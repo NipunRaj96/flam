@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import re
 from typing import Optional
+from urllib.parse import urlparse
 
 from executor.knowledge_base import discover_platform_patterns, get_supported_platforms
 
 _URL_RE = re.compile(r"https?://[^\s<>\"{}|\\^`\[\]]+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![A-Za-z0-9-])")
+# Things that look like emails but are file names or versions: logo@2x.png, python@3.11
+_SENTENCE_JOIN = re.compile(r"(\.(?:com|in|io|co|org|net|ai|dev|app|tech|so))\.[A-Z][a-z]+$")
+_NOT_EMAIL_TLD = re.compile(r"\.(png|jpe?g|gif|svg|webp|pdf|docx?|zip|js|css|html?|txt)$", re.IGNORECASE)
 _MAILTO_RE = re.compile(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", re.IGNORECASE)
 
 # "name [at] company [dot] com", "name (at) company.com"
@@ -47,10 +51,13 @@ def extract_urls(text: str) -> list[str]:
 
 def extract_emails(text: str) -> list[str]:
     text = deobfuscate(text)
+    mailtos = _MAILTO_RE.findall(text)
+    text = _URL_RE.sub(" ", text)  # an address inside a link (?ref=bob@gmail.com) is not where to apply
     seen: list[str] = []
-    for e in _MAILTO_RE.findall(text) + _EMAIL_RE.findall(text):
-        e = e.strip(".").lower()
-        if e not in seen:
+    for e in mailtos + _EMAIL_RE.findall(text):
+        e = _SENTENCE_JOIN.sub(r"\1", e.strip("."))  # "hr@acme.com.Thanks" (missing space) -> hr@acme.com
+        e = e.lower()
+        if e not in seen and not _NOT_EMAIL_TLD.search(e):
             seen.append(e)
     return seen
 
@@ -77,11 +84,26 @@ def pick_apply_email(text: str, emails: list[str]) -> Optional[str]:
     return max(emails, key=score)  # max() keeps the first of equal scores
 
 
+def _host_path(url: str) -> str:
+    p = urlparse(url)
+    return (p.hostname or "") + p.path  # no userinfo, query or fragment: those can't fake the site
+
+
 def classify_url(url: str) -> Optional[str]:
+    """Known platform only if the pattern matches the real host (or a subdomain of it)."""
+    hp = _host_path(url)
+    host_len = len(urlparse(url).hostname or "")
     for platform, pats in discover_platform_patterns().items():
-        if any(re.search(p, url, re.IGNORECASE) for p in pats):
-            return platform
+        for p in pats:
+            m = re.match(rf"(?:[a-z0-9-]+\.)*(?:{p})", hp, re.IGNORECASE)
+            if m and m.end() >= host_len:  # must cover the whole host: notion.so.evil.example is not notion.so
+                return platform
     return None
+
+
+def _skip_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in _SKIP_DOMAINS)
 
 
 def find_application_channel(text: str) -> tuple[Optional[str], Optional[str]]:
@@ -104,7 +126,7 @@ def find_application_channel(text: str) -> tuple[Optional[str], Optional[str]]:
         return "email_application", email
 
     for url in urls:
-        if not any(d in url.lower() for d in _SKIP_DOMAINS):
+        if not _skip_host(url):
             return "custom_career_page", url
 
     return None, None

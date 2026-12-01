@@ -24,13 +24,21 @@ _GITHUB_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/[\w-]+/?", re.IGNO
 
 def extract_text_from_pdf(pdf_bytes_or_path: bytes | str) -> str:
     src = io.BytesIO(pdf_bytes_or_path) if isinstance(pdf_bytes_or_path, bytes) else pdf_bytes_or_path
-    parts = []
+    parts, links = [], []
     with pdfplumber.open(src) as pdf:
         for page in pdf.pages:
             t = page.extract_text()
             if t:
                 parts.append(t.strip())
-    return "\n\n".join(parts).strip()
+            # Resumes often show "GitHub" / "LinkedIn" as clickable words; the URL is only in the link.
+            for h in page.hyperlinks:
+                uri = (h.get("uri") or "").strip()
+                if uri.startswith("http") and uri not in links:
+                    links.append(uri)
+    text = "\n\n".join(parts).strip()
+    if links:
+        text += "\n\nLinks: " + " ".join(links)
+    return text
 
 
 def regex_facts(text: str) -> dict[str, str]:

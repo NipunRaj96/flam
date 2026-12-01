@@ -1,0 +1,172 @@
+"""
+User-flow regression tests, written from bugs found by acting as a user through tests/harness.py.
+Needs Chromium (playwright install chromium); no network, no Telegram, no LLM.
+Run:  python -m tests.test_user_flows
+"""
+import asyncio
+import http.server
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tests.harness import Flam  # noqa: E402
+
+RESUME_TEXT = ("Jane Doe\njane@example.com +91-90000-00000\nlinkedin.com/in/jane-doe github.com/jane-d\n"
+               "Software Engineer at Acme since 2025. Built a queue-based pipeline that cut manual setup by 90%. "
+               "Built Shuttle, an app used by 400 riders. B.Tech Computer Science, Example University, 2025. "
+               "Skills: Python, FastAPI, Playwright, SQL, Docker.")
+
+PAGES = {
+    "/consent": """<form action="/done" method="post"><label>Full name <input name="name" required></label>
+        <label><input type="checkbox" name="agree" required> I agree to the privacy policy</label>
+        <button type="submit">Submit</button></form>""",
+    "/big": "<form action='/done' method='post'>" + "".join(
+        f"<label>Question {i} <input name='q{i}'></label>" for i in range(150)) + "<button>Submit</button></form>",
+    "/short": """<form action="/done" method="post"><label>Full name <input name="name"></label>
+        <label>Tagline <textarea name="t" maxlength="20"></textarea></label><button>Submit</button></form>""",
+    "/sneaky": """<script>const p = location.port;
+        window.open('http://localhost:' + p + '/secret-popup');
+        try { new WebSocket('ws://localhost:' + p + '/secret-ws'); } catch (e) {}</script>
+        <form action="/done" method="post"><label>Full name <input name="name"></label><button>Submit</button></form>""",
+    "/loop": "<script>setTimeout(()=>{while(true){}},200)</script><p>loading</p>",
+    "/late": """<div id=x></div><script>setTimeout(()=>{x.innerHTML='<form action="/done" method="post">'
+        + '<label>Full name <input name=name></label><button>Submit</button></form>'},2500)</script>""",
+}
+
+
+class _H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.server.gets.append(self.path)
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/consent")
+            self.end_headers()
+            return
+        body = PAGES.get(self.path, "<p>Thank you for applying</p>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.server.posts.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"<p>Thank you for applying</p>")
+
+
+def _server():
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    srv.posts, srv.gets = [], []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def text(sent) -> str:
+    return Flam.show(sent)
+
+
+async def main():
+    import net_guard
+    from bot import handlers
+
+    srv = _server()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    # Only 127.0.0.1 counts as "public" here, so localhost stands in for an internal host.
+    real = net_guard.is_public_host
+
+    async def only_127(host):
+        return host == "127.0.0.1" or (host != "localhost" and await real(host))
+    bot = await Flam.start(user_id=301)
+    net_guard.is_public_host = only_127
+    net_guard._cache.clear()
+
+    # queue: no profile is "pause", not "skip everything"
+    bot.queue_path.write_text(
+        "﻿status\tadded\tkind\tcompany\trole\turl\tlocation\tpay\tnote\n"     # BOM, as Excel writes it
+        f"queued\t2026-12-01\tform\tA\tR\t{base}/short\t\t\t\n"
+        f"queued\t2026-12-01\tform\tB\tR\t{base}/short\t\t\t\n", encoding="utf-8")
+    out = text(await bot.say("/jobs"))
+    assert "2 job(s)" in out and "Queue paused" in out, out
+    from bot import job_queue
+    assert [r["status"] for r in job_queue.load()] == ["queued", "queued"]
+    job_queue.set_status(f"{base}/short", "sent")  # duplicate URLs: only the first row changes
+    assert [r["status"] for r in job_queue.load()] == ["sent", "queued"]
+
+    # access: strangers and group chats get nothing
+    assert await bot.say("/profile", from_user=999) == []
+
+    # commands: unknown gets a hint, /help works
+    assert "/help" in text(await bot.say("/helpme"))
+    assert "applies to jobs" in text(await bot.say("/help"))
+
+    # /upload: a link or "hi" is not a resume, and flam keeps waiting for the real one
+    await bot.say("/upload")
+    assert "doesn't look like a resume" in text(await bot.say("https://boards.greenhouse.io/acme/jobs/1"))
+    assert "doesn't look like a resume" in text(await bot.say("hi"))
+    assert "Resume saved" in text(await bot.say(RESUME_TEXT))
+
+    # /fact: multi-word keys, reserved keys, honest removal
+    assert "notice_period" in text(await bot.say("/fact notice period 30 days"))
+    assert "come from your resume" in text(await bot.say("/fact skills Go"))
+    assert "no fact called" in text(await bot.say("/fact nokey -"))
+    assert "isn't a GitHub username" in text(await bot.say("/update_github bad_user!"))
+
+    # a required consent box blocks the browser: not "applied", and a retry is allowed
+    await bot.say(f"apply here {base}/consent")
+    await bot.say("/approve")                       # warns about the empty consent box
+    out = text(await bot.say("/approve"))
+    assert "didn't accept it" in out and "/done" not in srv.posts, out
+    assert "Already applied" not in text(await bot.say(f"apply here {base}/consent"))
+    await bot.say("/cancel")
+
+    # redirects to a non-public host are blocked
+    out = text(await bot.say(f"apply here {base}/redirect"))
+    assert "Couldn't prepare" in out, out
+
+    # pop-ups and WebSockets to a non-public host never connect
+    await bot.say(f"apply here {base}/sneaky")
+    await asyncio.sleep(2)
+    assert not any("secret" in g for g in srv.gets), srv.gets
+    await bot.say("/cancel")
+
+    # 150 fields: capped, and the user is told
+    out = text(await bot.say(f"apply here {base}/big"))
+    assert "This form has 150 fields" in out, out
+    await bot.say("/cancel")
+
+    # maxlength: /edit over the limit is refused; a huge /edit can't crash the reply
+    await bot.say(f"apply here {base}/short")
+    assert "at most 20" in text(await bot.say("/edit 2 " + "x" * 30))
+    assert "updated to" in text(await bot.say("/edit 1 " + "<&>" * 2000))
+    await bot.say("/cancel")
+
+    # a form that appears a few seconds after load is found
+    out = text(await bot.say(f"apply here {base}/late"))
+    assert "Preview" in out, out
+    await bot.say("/cancel")
+
+    # a page that freezes the browser gives up instead of hanging the bot
+    handlers._FILL_TIMEOUT = 8
+    out = text(await asyncio.wait_for(bot.say(f"apply here {base}/loop"), 60))
+    assert "took too long" in out, out
+
+    # long previews are split without breaking <pre> or &entities;
+    parts = handlers._split_block("<pre>" + ("a &amp; b " * 1200) + "</pre>")
+    assert len(parts) > 1 and all(p.startswith("<pre>") and p.endswith("</pre>") for p in parts)
+    assert all(len(p) <= handlers._MAX_MSG for p in parts)
+    assert not any(p.endswith("&am</pre>") or p.endswith("&</pre>") for p in parts)
+
+    srv.shutdown()
+    print("ALL USER FLOWS PASSED")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

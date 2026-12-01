@@ -74,6 +74,12 @@ _SENSITIVE_RE = re.compile(
     r"date of birth|dob|sexual orientation|criminal|convict\w*)\b",
     re.IGNORECASE,
 )
+# Never filled for the user, whatever the page or the model says: secrets and money movement.
+_SECRET_RE = re.compile(
+    r"password|passcode|\botp\b|one[- ]time|verification code|\bpin\b|cvv|card number|credit card|debit card|"
+    r"bank|account number|\bifsc\b|\bupi\b|aadhaar|\bpan\b|\bssn\b|social security",
+    re.IGNORECASE,
+)
 _DECLINE_RE = re.compile(
     r"prefer not|decline|do not wish|don'?t wish|rather not|not to (say|disclose)|choose not", re.IGNORECASE
 )
@@ -163,9 +169,15 @@ class AnswerGenerator:
         user_template: Optional[str] = None,
         choices: Optional[list[str]] = None,
         post: Optional["PostInfo"] = None,
+        max_chars: Optional[int] = None,
     ) -> AnswerResult:
         ctx = context or {}
         facts = self._facts(ctx)
+
+        if _SECRET_RE.search(question):
+            return _manual("Passwords, OTPs, bank and ID numbers: I never fill these. Do it yourself if it's genuine.")
+        if not choices and _SENSITIVE_RE.search(question):
+            return _manual("Personal question. I don't answer these for you.")
 
         if choices:
             return await self._choose(question, field_type, choices, jd_text, ctx, facts, post)
@@ -180,7 +192,7 @@ class AnswerGenerator:
                 return AnswerResult(value=value, source="profile", context_keys_used=[f"fact:{key}"])
             return _manual(f"Not in your profile. Add it with {_FACT_HINT.get(key, f'/fact {key} <value>')}")
 
-        return await self._open_answer(question, field_type, jd_text, ctx, facts, user_template, post)
+        return await self._open_answer(question, field_type, jd_text, ctx, facts, user_template, post, max_chars)
 
     # -----------------------------------------------------------------------
     # Dates
@@ -273,13 +285,16 @@ class AnswerGenerator:
     # Open-ended
     # -----------------------------------------------------------------------
 
-    async def _open_answer(self, question, field_type, jd_text, ctx, facts, user_template, post) -> AnswerResult:
+    async def _open_answer(self, question, field_type, jd_text, ctx, facts, user_template, post,
+                           field_max: Optional[int] = None) -> AnswerResult:
         if not llm.has_llm():
             return _manual("No AI key configured.")
         if not (ctx.get("resume") or ctx.get("linkedin") or ctx.get("github") or facts):
             return _manual("I have no profile yet. Send /upload first.")
 
         max_chars, max_words = parse_limit(question)
+        if field_max:  # the field's own maxlength beats anything the label says
+            max_chars = min(max_chars or field_max, field_max)
         prompt = build_user_prompt(question, field_type, jd_text, ctx, facts, post, max_chars, max_words)
         tokens = 700 if field_type == "paragraph" else 200
         if max_words:
