@@ -24,6 +24,7 @@ os.environ.setdefault("FLAM_QUEUE_PATH", f"{DATA}/flam-queue.tsv")
 subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
 
 import gradio as gr  # noqa: E402
+import spaces  # noqa: E402  (preinstalled on ZeroGPU hardware)
 
 from bot import job_queue  # noqa: E402
 from bot.main import main  # noqa: E402
@@ -45,6 +46,12 @@ threading.Thread(target=_run_bot, daemon=True).start()
 def status() -> str:
     state = f"❌ bot stopped ({_error[-1]}), see the Space logs" if _error else "✅ bot running"
     return f"{state}\nup since {started:%d %b %H:%M} UTC\njobs queued: {len(job_queue.queued())}"
+
+
+@spaces.GPU
+def _zerogpu_stub() -> None:
+    """Never called. Free Gradio Spaces run on ZeroGPU, which refuses to start an app
+    without at least one @spaces.GPU function; flam itself needs no GPU."""
 
 
 with gr.Blocks(title="flam") as demo:
