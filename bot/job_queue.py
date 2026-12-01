@@ -39,7 +39,7 @@ def load() -> list[dict]:
     path = queue_path()
     if not path.exists():
         return []
-    with path.open(newline="", encoding="utf-8") as f:
+    with path.open(newline="", encoding="utf-8-sig") as f:  # -sig: Excel adds a BOM that hides the header
         return [{c: (row.get(c) or "").strip() for c in COLUMNS}
                 for row in csv.DictReader(f, delimiter="\t")]
 
@@ -53,6 +53,7 @@ def set_status(url: str, status: str) -> None:
     for r in rows:
         if r["url"] == url and r["status"] in ("queued", "next-week"):
             r["status"] = status
+            break  # only the row being worked on, not a duplicate of it further down
     path = queue_path()
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="", encoding="utf-8") as f:

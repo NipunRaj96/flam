@@ -51,7 +51,7 @@ from custom_page.executor import CustomPageExecutor
 from email_service.router import EmailApplicationService
 from executor.form_executor import FormExecutor
 from generator import llm
-from generator.answer_generator import AnswerGenerator
+from generator.answer_generator import _FACT_HINT, AnswerGenerator
 from idempotency import (
     check_duplicate,
     check_rate_limit,
@@ -81,6 +81,7 @@ _email_service: Optional[EmailApplicationService] = None
 _generator: Optional[AnswerGenerator] = None
 
 _MAX_MSG = 3800  # Telegram's limit is 4096; keep headroom for tags
+_FILL_TIMEOUT = 120  # seconds to open, read and fill one page
 
 
 def set_executor(executor: FormExecutor) -> None:
@@ -123,6 +124,8 @@ def authorized(fn):
     @functools.wraps(fn)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
+        if getattr(update.effective_chat, "type", "private") != "private":
+            return  # flam keeps your profile per private chat; groups would get a second, empty one
         if user is None or not _allowed(user.id):
             log_event("unauthorized_access", {"user_id": getattr(user, "id", None)})
             return
@@ -167,8 +170,7 @@ async def _send_blocks(update: Update, first: Optional[Message], blocks: list[st
     """Send blocks as one or more messages, never splitting inside a block."""
     chunks: list[str] = []
     cur = ""
-    for b in blocks:
-        b = b if len(b) <= _MAX_MSG else b[:_MAX_MSG] + "…"
+    for b in (piece for block in blocks for piece in _split_block(block)):
         if cur and len(cur) + len(b) + 2 > _MAX_MSG:
             chunks.append(cur)
             cur = b
@@ -181,6 +183,43 @@ async def _send_blocks(update: Update, first: Optional[Message], blocks: list[st
             await _edit(first, chunk)
         else:
             await _reply(update, chunk)
+
+
+def _split_block(block: str) -> list[str]:
+    """Split an over-long block on line or word breaks, keeping a <pre> wrapper on every piece."""
+    if len(block) <= _MAX_MSG:
+        return [block]
+    pre = block.startswith("<pre>") and block.endswith("</pre>")
+    body, room = (block[5:-6], _MAX_MSG - 11) if pre else (block, _MAX_MSG)
+    pieces = []
+    while body:
+        if len(body) <= room:
+            cut = len(body)
+        else:
+            cut = max(body.rfind("\n", 0, room), body.rfind(" ", 0, room))
+            cut = cut if cut > room // 2 else room
+            amp = body.rfind("&", 0, cut)  # never split an entity like &amp;
+            if amp > body.rfind(";", 0, cut):
+                cut = amp
+        pieces.append(f"<pre>{body[:cut]}</pre>" if pre else body[:cut])
+        body = body[cut:].lstrip("\n ")
+    return pieces
+
+
+def _shrink_image(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Vision APIs reject very large images; scale anything big down to 2048px JPEG."""
+    import io
+    from PIL import Image
+    try:
+        img = Image.open(io.BytesIO(data))
+        if max(img.size) <= 2048 and len(data) <= 3_500_000:
+            return data, mime
+        img.thumbnail((2048, 2048))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=88)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return data, mime
 
 
 def _resume_path(user_id: int) -> Path:
@@ -234,12 +273,14 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if facts:
         shown = ", ".join(f"{k.replace('_', ' ')}: {v[:40]}" for k, v in facts.items() if k not in ("about", "skills"))
         lines.append(f"\n🧾 <b>Facts</b>\n{esc(shown)}")
-    lines.append("\n🎨 <b>Style:</b> " + (esc(tmpl[:200]) if tmpl else "default (plain and direct)"))
-    await _reply(update, "\n".join(lines))
+    lines.append("\n🎨 <b>Style:</b> " + (esc(tmpl[:200]) + ("…" if len(tmpl) > 200 else "") if tmpl else "default (plain and direct)"))
+    await _send_blocks(update, None, ["\n".join(lines)])
     if pdf.exists():
         await _send_resume_image(update, pdf)
 
 
+_KNOWN_FACTS = set(_FACT_HINT) | {"name", "email", "phone", "college", "degree", "graduation_year",
+                                   "linkedin", "github", "portfolio", "gender_pronouns"}
 _LINKEDIN_RE = re.compile(r"linkedin\.com/in/[\w%-]+", re.IGNORECASE)
 _GITHUB_USER_RE = re.compile(r"github\.com/([A-Za-z0-9-]+)", re.IGNORECASE)
 
@@ -340,15 +381,21 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _reply(update, "📄 Send your resume as a <b>PDF</b>, or paste the text in your next message.")
 
 
-async def _process_resume_text(update: Update, chat_id: int, text: str) -> None:
+async def _process_resume_text(update: Update, chat_id: int, text: str, from_pdf: bool = False) -> None:
     user = await get_or_create_user(chat_id)
+    if len(text.strip()) < 200 or re.fullmatch(r"\s*https?://\S+.*", text.strip(), re.DOTALL) and "\n" not in text.strip():
+        await _reply(update, "🤔 That doesn't look like a resume (it's too short, or just a link). "
+                             "Send your resume as a PDF, or paste the full text. /cancel to stop.")
+        return
     status = await _reply(update, "⏳ Reading your resume…")
     await upsert_context(user.id, TYPE_RESUME, text)
     facts = await extract_structured_profile_from_resume(text)
-    if facts:
-        import json
-        await upsert_context(user.id, TYPE_FACTS, json.dumps(facts))
+    await upsert_context(user.id, TYPE_FACTS, json.dumps(facts or {}))  # never keep the old resume's facts
     state.clear_waiting(chat_id)
+    pdf_note = ""
+    if not from_pdf and _resume_path(user.id).exists():  # the old PDF no longer matches this text
+        _resume_path(user.id).unlink()
+        pdf_note = "\n📎 I removed your old resume PDF. Send the new PDF too if forms ask for a file."
 
     skills = ", ".join(s.strip() for s in facts.get("skills", "").split(",")[:8] if s.strip())
     missing = [k for k in ("name", "email", "phone", "college") if not facts.get(k)]
@@ -360,7 +407,7 @@ async def _process_resume_text(update: Update, chat_id: int, text: str) -> None:
     if missing:
         msg.append(f"\nI couldn't find: {esc(', '.join(missing))}. Add with /fact if a form will ask.")
     msg.append("\nTip: add things a resume doesn't say, e.g. <code>/fact notice_period 30 days</code>")
-    await _edit(status, "\n".join(msg))
+    await _edit(status, "\n".join(msg) + pdf_note)
 
 
 @authorized
@@ -369,7 +416,12 @@ async def handle_update_github(update: Update, context: ContextTypes.DEFAULT_TYP
     if not context.args:
         await _reply(update, "Usage: <code>/update_github username</code>")
         return
-    username = context.args[0].strip().lstrip("@")
+    raw = context.args[0].strip()
+    m = _GITHUB_USER_RE.search(raw)
+    username = (m.group(1) if m else raw).lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", username):
+        await _reply(update, f"<code>{esc(raw)}</code> isn't a GitHub username. Try <code>/update_github NipunRaj96</code>.")
+        return
     status = await _reply(update, f"⏳ Reading <code>{esc(username)}</code>'s public repositories…")
     try:
         repos = await fetch_github_profile_data(username)
@@ -447,17 +499,25 @@ async def handle_fact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ))
         return
 
-    key = re.sub(r"[\s-]+", "_", context.args[0].strip().lower())
-    value = " ".join(context.args[1:]).strip()
+    args = [a.lower() for a in context.args]
+    n = next((k for k in (3, 2) if len(args) > k and "_".join(args[:k]).replace("-", "_") in _KNOWN_FACTS), 1)
+    key = re.sub(r"[\s-]+", "_", "_".join(args[:n]).strip())  # "/fact notice period 30 days" -> notice_period
+    value = " ".join(context.args[n:]).strip()
+    if key in ("about", "skills"):
+        await _reply(update, "Skills and the About summary come from your resume. Update them by sending a new resume with /upload.")
+        return
     if not value:
-        await _reply(update, "Usage: <code>/fact key value</code>")
+        await _reply(update, "Usage: <code>/fact key value</code>, e.g. <code>/fact notice_period 30 days</code>")
         return
     if value == "-":
+        if key not in get_facts(await get_context(user.id)):
+            await _reply(update, f"There's no fact called <code>{esc(key)}</code>. Send /fact to see yours.")
+            return
         await set_user_fact(user.id, key, "")
         await _reply(update, f"🗑 Removed <code>{esc(key)}</code>.")
     else:
         await set_user_fact(user.id, key, value)
-        await _reply(update, f"✅ <code>{esc(key)}</code> = {esc(value)}")
+        await _reply(update, f"✅ <code>{esc(key)}</code> = {esc(value[:300])}" + ("…" if len(value) > 300 else ""))
 
 
 @authorized
@@ -528,14 +588,15 @@ async def _handle_image(update: Update, tg_file, mime: str, caption: str) -> Non
         return
     status = await _reply(update, "👀 Reading the screenshot…")
     try:
-        data = bytes(await tg_file.download_as_bytearray())
+        data, mime = _shrink_image(bytes(await tg_file.download_as_bytearray()), mime)
         text = await llm.read_image_text(data, mime)
     except Exception as exc:
         logger.warning("Screenshot read failed: %s", exc)
         await _edit(status, "❌ I couldn't read that image. Try a sharper screenshot, or paste the text.")
         return
-    if len(text.strip()) < 15:
-        await _edit(status, "❌ I couldn't find readable text in that image.")
+    if len(text.strip()) < 40 or re.search(r"\bno (readable |visible )?text\b|doesn'?t contain (any )?text", text, re.I):
+        await _edit(status, "🤔 That doesn't look like a job post: I couldn't find any job text in the picture. "
+                            "Send a screenshot of the post, or paste the text.")
         return
     log_event("screenshot_read", {"chars": len(text)})
     await _handle_post(update, f"{caption}\n\n{text}".strip(), status)
@@ -571,17 +632,26 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         text = ""
 
     caption = (msg.caption or "").lower()
-    has_resume = TYPE_RESUME in await get_context(user.id)
-    is_resume = state.get_waiting(chat_id) == "waiting_resume" or "resume" in caption or re.search(r"\bcv\b", caption) or not has_resume
+    ctx_now = await get_context(user.id)
+    has_resume = TYPE_RESUME in ctx_now
+    mine = [v.lower() for k, v in get_facts(ctx_now).items() if k in ("email", "name") and len(v) > 4]
+    looks_like_mine = not caption and any(v in text.lower() for v in mine)  # a new version of your own resume
+    is_resume = (state.get_waiting(chat_id) == "waiting_resume" or "resume" in caption
+                 or re.search(r"\bcv\b", caption) or not has_resume or looks_like_mine)
 
     if len(text.strip()) < 50:
         tmp.unlink(missing_ok=True)
-        await _reply(update, "⚠️ I couldn't read text from that PDF (scanned image?). Paste the text instead.")
+        await _reply(update, "⚠️ I couldn't read any text from that PDF. It may be a scan or a damaged file. "
+                             "Send another PDF, or paste the text instead.")
         return
 
     if is_resume:
+        if len(text.strip()) < 200:
+            tmp.unlink(missing_ok=True)
+            await _reply(update, "🤔 That PDF has very little text for a resume. Is it the right file?")
+            return
         tmp.replace(_resume_path(user.id))
-        await _process_resume_text(update, chat_id, text)
+        await _process_resume_text(update, chat_id, text, from_pdf=True)
     else:
         tmp.unlink(missing_ok=True)
         await _handle_post(update, f"{msg.caption or ''}\n\n{text}".strip())
@@ -591,11 +661,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # The main flow: post -> channel -> draft -> preview
 # ---------------------------------------------------------------------------
 
-async def _handle_post(update: Update, text: str, status: Optional[Message] = None) -> None:
+async def _handle_post(update: Update, text: str, status: Optional[Message] = None) -> str:
+    """Returns why it stopped: started, busy, no_channel, no_profile, duplicate, limited."""
     chat_id = _chat_id(update)
     if state.has_pending(chat_id):
         await _reply(update, "⚠️ You already have an application waiting.\n/approve or /cancel it before sending another.")
-        return
+        return "busy"
 
     async def say(t: str) -> None:
         nonlocal status
@@ -615,13 +686,13 @@ async def _handle_post(update: Update, text: str, status: Optional[Message] = No
         seen = f" (<b>{esc(post.headline())}</b>)" if post.role or post.company else ""
         await say(f"ℹ️ I read the post{seen} but found no email address or apply link in it.\n"
                   "Send the link or email too and I'll take it from there.")
-        return
+        return "no_channel"
     log_event("application_channel_detected", {"channel": channel, "chat_id": chat_id})
 
     ctx = await get_context_for_jd(user.id, jd_text=text)
     if not (ctx.get(TYPE_RESUME) or ctx.get(TYPE_LINKEDIN) or ctx.get(TYPE_GITHUB)):
         await say("📄 I need your resume first. Send it with /upload, then send this post again.")
-        return
+        return "no_profile"
 
     is_email = channel == "email_application"
     form_id = target.lower() if is_email else await resolve_canonical_url(target)
@@ -632,23 +703,24 @@ async def _handle_post(update: Update, text: str, status: Optional[Message] = No
         log_event("duplicate_blocked", {"user_id": user.id})
         when = (dup.submitted_at or dup.created_at).strftime("%d %b")
         await say(f"⚠️ <b>Already applied</b> on {when} ({esc(dup.status)}).\n<code>{esc(form_id)}</code>")
-        return
+        return "duplicate"
 
     limited, count, limit = await check_rate_limit(user.id)
     if limited:
-        await say(f"⛔ Daily limit reached ({count}/{limit}). It resets at midnight UTC.")
-        return
+        await say(f"⛔ Daily limit reached ({count}/{limit}). It resets at 5:30 AM IST (midnight UTC).")
+        return "limited"
 
     app = await create_application(user.id, jd_hash, form_id, channel, post.role, post.company)
     if app is None:
         await say("⚠️ That application was already submitted.")
-        return
+        return "duplicate"
 
     tmpl = await get_template(user.id)
     if is_email:
         await _run_email(update, say, status, user.id, app.id, target, text, ctx, tmpl, post, jd_hash, form_id)
     else:
         await _run_form(update, say, status, user.id, app.id, channel, form_id, text, ctx, tmpl, post, jd_hash)
+    return "started"
 
 
 async def _run_email(update, say, status, user_id, app_id, to_email, text, ctx, tmpl, post: PostInfo, jd_hash, form_id):
@@ -659,7 +731,8 @@ async def _run_email(update, say, status, user_id, app_id, to_email, text, ctx, 
     except Exception as exc:
         logger.error("Email draft failed: %s", exc, exc_info=True)
         await mark_failed(app_id, str(exc))
-        await say(f"❌ Couldn't write the email: {esc(exc)}\nSend the post again to retry.")
+        why = "the AI key isn't set up" if "GROQ_API_KEY" in str(exc) else "the AI call failed"
+        await say(f"❌ Couldn't write the email ({why}). Send the post again to retry.")
         return
 
     await mark_pending_approval(app_id)
@@ -708,13 +781,20 @@ async def _run_form(update, say, status, user_id, app_id, channel, form_id, text
             if not ex._browser:
                 await ex.start()
             resume = _resume_path(user_id)
-            page, fields, notes = await ex.fill(form_id, generator, text, ctx, tmpl, post,
-                                                str(resume) if resume.exists() else None)
+            page, fields, notes = await asyncio.wait_for(
+                ex.fill(form_id, generator, text, ctx, tmpl, post, str(resume) if resume.exists() else None),
+                timeout=_FILL_TIMEOUT)
         else:
             ex = _form_executor or FormExecutor()
             if not ex._browser:
                 await ex.start()
-            page, fields, notes = await ex.fill(channel, form_id, generator, text, ctx, tmpl, post)
+            page, fields, notes = await asyncio.wait_for(
+                ex.fill(channel, form_id, generator, text, ctx, tmpl, post), timeout=_FILL_TIMEOUT)
+    except asyncio.TimeoutError:
+        await mark_failed(app_id, "timed out")
+        await say("❌ <b>That page took too long</b> (over 2 minutes), so I gave up on it. "
+                  "It may be broken or blocking bots; try applying on the site yourself.")
+        return
     except Exception as exc:
         logger.error("Form fill failed (%s): %s", channel, exc, exc_info=True)
         await mark_failed(app_id, str(exc))
@@ -792,6 +872,10 @@ async def handle_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _reply(update, f"Pick a number from 1 to {len(pending.filled_fields)}.")
         return
     f = pending.filled_fields[int(target) - 1]
+    if f.get("maxlength") and len(value) > f["maxlength"]:
+        await _reply(update, f"⚠️ That's {len(value)} characters; this field takes at most {f['maxlength']}. "
+                             "Shorten it and send /edit again.")
+        return
     if pending.platform == "yc_note":  # no live page, just the text you paste
         f["value"] = value
         await _send_blocks(update, None, _yc_blocks(pending.post, pending.form_url, value))
@@ -805,7 +889,8 @@ async def handle_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     f.update(value=value, skipped=False, flagged=False, note="", source="user", edited=True)
     pending.warned = False
-    await _reply(update, f"✏️ <b>{esc(target)}.</b> updated to:\n{esc(value)}")
+    shown = value if len(value) <= 500 else value[:500] + f"… ({len(value)} characters)"
+    await _reply(update, f"✏️ <b>{esc(target)}.</b> updated to:\n{esc(shown)}")
 
 
 @authorized
@@ -813,7 +898,14 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = _chat_id(update)
     pending = state.get(chat_id)
     if not pending:
-        await _reply(update, "No pending application to approve.")
+        await _reply(update, "No pending application to approve. If I restarted since the preview, "
+                             "send the post again.")
+        return
+    if pending.page and pending.page.is_closed():
+        state.remove(chat_id)
+        await mark_failed(pending.application_id, "page closed")
+        await _reply(update, "⚠️ The form page closed before you approved (I may have restarted). "
+                             "Send the post again and I'll redo it.")
         return
 
     empty = [i for i, f in enumerate(pending.filled_fields, 1)
@@ -898,6 +990,12 @@ async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _after_done(update, pending, "skipped")
 
 
+@authorized
+async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cmd = (update.effective_message.text or "").split()[0]
+    await _reply(update, f"I don't know <code>{esc(cmd[:40])}</code>. Send /help to see what I can do.")
+
+
 # ---------------------------------------------------------------------------
 # /jobs: the career-ops queue
 # ---------------------------------------------------------------------------
@@ -924,13 +1022,17 @@ async def _start_next(update: Update) -> None:
         await _reply(update, f"➡️ Next: <b>{esc(head)}</b> ({len(job_queue.queued())} left)")
         if item["kind"] == "yc":
             await _start_yc(update, item)
+            why = "started"
         else:
-            await _handle_post(update, job_queue.as_post_text(item))
+            why = await _handle_post(update, job_queue.as_post_text(item))
         pending = state.get(chat_id)
         if pending:
             pending.queue_url = item["url"]
             return
-        job_queue.set_status(item["url"], "skipped")
+        if why in ("no_profile", "limited", "busy"):
+            await _reply(update, "⏸ Queue paused. The rest stay queued; send /jobs when you're ready.")
+            return
+        job_queue.set_status(item["url"], "skipped" if why == "duplicate" else "failed")
     await _reply(update, "🎉 Queue is empty. Tonight's search will add more.")
 
 
@@ -980,6 +1082,6 @@ _COMMANDS.update({
     "start": handle_start, "upload": handle_upload, "update_github": handle_update_github,
     "github": handle_update_github, "linkedin": handle_linkedin, "template": handle_template,
     "fact": handle_fact, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
-    "history": handle_history, "profile": handle_status, "logs": handle_logs, "approve": handle_approve,
+    "history": handle_history, "profile": handle_status, "help": handle_start, "logs": handle_logs, "approve": handle_approve,
     "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs,
 })

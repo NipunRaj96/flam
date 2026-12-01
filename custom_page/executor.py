@@ -133,7 +133,7 @@ _SCAN_JS = r"""
     else if (type === 'file') ft = 'file';
     else if (type === 'date') ft = 'date';
     else if (['datetime-local', 'time', 'month', 'week', 'color', 'range'].includes(type)) ft = 'unsupported';
-    fields.push({ field_type: ft, label: label.slice(0, 200), confidence: conf || 0.2, required, choices, ids: [id], accept: el.getAttribute('accept') || '' });
+    fields.push({ field_type: ft, label: label.slice(0, 200), confidence: conf || 0.2, required, choices, ids: [id], accept: el.getAttribute('accept') || '', maxlength: el.maxLength > 0 ? el.maxLength : null });
   }
 
   // Single checkbox: its option text IS the question.
@@ -201,11 +201,21 @@ class CustomPageExecutor:
                 await page.wait_for_load_state("networkidle", timeout=8_000)
             except Exception:
                 pass
+            try:  # some pages build the form with JS a few seconds after load
+                await page.wait_for_selector("input:not([type=hidden]), textarea, select", timeout=8_000)
+            except Exception:
+                pass
 
             scan: dict[str, Any] = await page.evaluate(_SCAN_JS)
             fields: list[dict] = [f for f in scan["fields"] if f["field_type"] != "unsupported" or f["label"]]
+            total = len(fields)
             fields = fields[:_MAX_FIELDS]
             if not fields:
+                frames = [f.url for f in page.frames[1:] if f.url.startswith("http")]
+                if frames:
+                    raise RuntimeError(
+                        "The form on that page is inside an embedded frame, which I can't fill from there. "
+                        f"Send me this link instead: {frames[0]}")
                 raise RuntimeError(
                     "I couldn't find an application form on that page. It may be a job description page "
                     "(look for an 'Apply' button and send me that link) or a portal that needs a login."
@@ -213,6 +223,8 @@ class CustomPageExecutor:
             log_event("custom_page_inspected", {"url": page_url, "fields_detected": len(fields)})
 
             notes: list[str] = []
+            if total > _MAX_FIELDS:
+                notes.append(f"This form has {total} fields. I filled the first {_MAX_FIELDS}; do the rest on the site.")
             if scan["captcha"]:
                 notes.append("This page has a CAPTCHA. Submitting may fail; you may need to apply by hand.")
             if scan["hasNext"] and not scan["submit"]:
@@ -222,7 +234,7 @@ class CustomPageExecutor:
 
             filled = await self._answer_fields(page, fields, generator, jd_text, context, user_template, post, resume_path)
             return page, filled, notes
-        except Exception:
+        except BaseException:  # incl. cancellation from the fill timeout: never leave a page running
             await page.close()
             raise
 
@@ -245,12 +257,16 @@ class CustomPageExecutor:
                 jobs.append((i, generator.generate(
                     question=label, field_type=ft, jd_text=jd_text, context=context,
                     user_template=user_template, choices=f.get("choices") or None, post=post,
+                    max_chars=f.get("maxlength"),
                 )))
 
         # 2. generate in parallel, then fill in page order
         results = await asyncio.gather(*[j[1] for j in jobs])
         for (i, _), result in zip(jobs, results):
             f = fields[i]
+            if result.value and f.get("maxlength") and len(result.value) > f["maxlength"]:
+                result.flagged = True
+                result.note = f"Too long for this field (max {f['maxlength']} characters). Shorten it with /edit."
             if result.value:
                 try:
                     await self._apply(page, f, result.value)
@@ -334,6 +350,19 @@ class CustomPageExecutor:
         await btn.click()
         logger.info("Clicked submit for application %d", application_id)
 
+        # The browser refuses to send a form with empty required fields; that is not "applied".
+        await page.wait_for_timeout(500)
+        try:
+            invalid = await page.evaluate(
+                "() => [...document.querySelectorAll('input:invalid, textarea:invalid, select:invalid')].length")
+        except Exception:  # page is navigating away: the form was sent
+            invalid = 0
+        if invalid:
+            await page.close()
+            raise RuntimeError(
+                f"The site didn't accept it: {invalid} required field(s) are still empty or invalid "
+                "(often a consent box I don't tick). Nothing was sent, so you can retry.")
+
         confirmed = await wait_for_confirmation(page)
         label = f"receipt_custom_{application_id}" if confirmed else f"unconfirmed_custom_{application_id}"
         receipt = await self._screenshot(page, label)
@@ -363,4 +392,5 @@ def _entry(f: dict, value: Optional[str], source: str, flagged: bool, note: str 
         "context_keys_used": keys or [],
         "note":              note,
         "_handle":           None if f["field_type"] in ("file", "unsupported") else f,
+        "maxlength":         f.get("maxlength"),
     }

@@ -49,6 +49,7 @@ _ENV_PATH = _PROJECT_ROOT / "secrets" / ".env"
 
 _MENU = [
     ("start", "How to use flam"),
+    ("help", "What I can do"),
     ("upload", "Upload your resume (PDF or text)"),
     ("update_github", "Sync your GitHub projects"),
     ("linkedin", "Add LinkedIn text"),
@@ -104,9 +105,9 @@ async def main() -> None:
         sys.exit(1)
     if not os.getenv("GROQ_API_KEY"):
         logger.warning("GROQ_API_KEY is not set: answers, email drafts and screenshot reading will not work.")
-    if not os.getenv("ALLOWED_TELEGRAM_IDS", "").strip():
-        logger.error("ALLOWED_TELEGRAM_IDS is not set. Add your Telegram user id to secrets/.env "
-                     "so only you can use this bot.")
+    if not [x for x in os.getenv("ALLOWED_TELEGRAM_IDS", "").split(",") if x.strip().isdigit()]:
+        logger.error("ALLOWED_TELEGRAM_IDS has no numeric Telegram user id. Add yours to secrets/.env "
+                     "(e.g. ALLOWED_TELEGRAM_IDS=123456789) so only you can use this bot.")
         sys.exit(1)
 
     init_db(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./flam.db"))
@@ -131,6 +132,7 @@ async def main() -> None:
 
     for name, fn in handlers._COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(MessageHandler(filters.COMMAND, handlers.handle_unknown))  # after the real commands
     app.add_handler(MessageHandler(filters.PHOTO, handlers.handle_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, handlers.handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.handle_message))

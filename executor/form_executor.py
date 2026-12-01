@@ -123,7 +123,7 @@ class FormExecutor:
 
             if not filled_fields:
                 raise RuntimeError("I couldn't find any questions on that page. The link may be wrong or the form closed.")
-        except Exception:
+        except BaseException:  # incl. cancellation from the fill timeout: never leave a page running
             await page.close()
             raise
 
