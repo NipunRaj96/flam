@@ -31,6 +31,33 @@ def _swap(m: re.Match) -> str:
     return rep.capitalize() if m.group(1)[0].isupper() else rep
 
 
+# Sentences the model writes about its own input or about "fit" instead of about the work.
+_META_RE = re.compile(
+    r"\b(my|the|your) (candidate )?profile\b|\b(my|the) resume (says|lists|mentions|shows|does|doesn)|"
+    r"\bnot (listed|mentioned|stated|included)\b|"
+    r"\b(this|which|that|it|these) (directly )?(matches|aligns|align)\b|\b(match|matches) (the|your|what you)\b|"
+    r"\b(this|these|which) (projects? |experiences? )?(shows?|proves?|demonstrates?)\b",
+    re.IGNORECASE,
+)
+_SELF_NEG_RE = re.compile(r"^I (did not|didn't|have not|haven't|do not have|don't have)\b", re.IGNORECASE)
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z₹0-9])")
+
+
+def drop_meta(text: str) -> str:
+    """Remove sentences about the profile itself, self-negatives and "this matches your needs" filler.
+    Runs on every answer and email body, because prompts alone don't stop the model doing it."""
+    text = re.sub(r"\b(my|the) (resume|profile) (lists|mentions|shows|includes)\b", "I've worked with", text, flags=re.I)
+    text = re.sub(r"\bI recently\s+", "I ", text)
+    out_lines = []
+    for line in text.split("\n"):
+        sents = _SENT_SPLIT.split(line)
+        kept = [s for s in sents if not (_META_RE.search(s) or _SELF_NEG_RE.search(s.strip()))]
+        if kept or not line.strip():
+            out_lines.append(" ".join(kept))
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+    return cleaned or text.strip()  # never blank an answer completely
+
+
 def clean_answer(text: str, field_type: str = "paragraph", max_chars: Optional[int] = None) -> str:
     t = re.sub(r"<think>.*?(?:</think>|$)", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
     t = _PREFIX_RE.sub("", t)
@@ -44,12 +71,14 @@ def clean_answer(text: str, field_type: str = "paragraph", max_chars: Optional[i
     t = re.sub(r"^\s{0,3}#{1,6}\s*", "", t, flags=re.MULTILINE)
     t = re.sub(r"^\s*[*•]\s+", "- ", t, flags=re.MULTILINE)
 
+    t = t.replace("\u2011", "-").replace("\u2010", "-")  # non-breaking hyphens some models emit
     # dashes: em dash reads as machine-written
     t = re.sub(r"\s*—\s*", ", ", t)
     t = re.sub(r"(?<=\d)\s*–\s*(?=\d)", "-", t)
     t = re.sub(r"\s*–\s*", ", ", t)
 
     t = _SWAP_RE.sub(_swap, t)
+    t = drop_meta(t)
 
     # outer quotes
     if len(t) > 1 and t[0] == t[-1] and t[0] in "\"'“”":

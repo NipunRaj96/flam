@@ -91,6 +91,9 @@ _PERSONAL_FACT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Questions only the candidate's memory can answer when the profile is silent (prompt rule 1e).
+_RECALL_RE = re.compile(r"hardest|difficult|challeng|went wrong|mistake|fail|learn|regret|conflict|disagree", re.IGNORECASE)
+
 _FACT_HINT = {
     "notice_period": "/fact notice_period 30 days",
     "current_ctc": "/fact current_ctc 12 LPA",
@@ -156,7 +159,7 @@ class AnswerGenerator:
                  fallback_profile: Optional[dict[str, str]] = None) -> None:
         # Arguments kept for backward compatibility. The key and model are read from the
         # environment at call time (generator/llm.py); fallback_profile is no longer used.
-        self._sem = asyncio.Semaphore(4)  # parallel questions, gentle on Groq rate limits
+        self._sem = asyncio.Semaphore(2)  # Groq free tier: ~7k input tokens a minute, so few calls at once
 
     # -----------------------------------------------------------------------
 
@@ -305,7 +308,7 @@ class AnswerGenerator:
         try:
             async with self._sem:
                 raw = await llm.chat(messages, temperature=0.4, max_tokens=tokens)
-                if "NEEDS_MANUAL_REVIEW" in raw and not _PERSONAL_FACT_RE.search(question):
+                if "NEEDS_MANUAL_REVIEW" in raw and not (_PERSONAL_FACT_RE.search(question) or _RECALL_RE.search(question)):
                     logger.info("Model refused %r; retrying once", question)
                     messages += [
                         {"role": "assistant", "content": raw},
@@ -315,6 +318,8 @@ class AnswerGenerator:
                             "anything it does not cover. Do not reply NEEDS_MANUAL_REVIEW.")},
                     ]
                     raw = await llm.chat(messages, temperature=0.4, max_tokens=tokens)
+        except llm.DailyLimitError as exc:
+            return _manual(f"{exc} Answer this one yourself, or retry later.")
         except Exception as exc:
             logger.warning("Answer generation failed for %r: %s", question, exc)
             return _manual("The AI call failed. Answer this one yourself.")
