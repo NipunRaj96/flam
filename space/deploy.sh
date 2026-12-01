@@ -14,6 +14,6 @@ git -C "$ROOT" ls-files -co --exclude-standard \
   | grep -v -E '^(space/|tests/|README\.md$|readme\.md$)' > "$LIST"
 rsync -a --files-from="$LIST" "$ROOT/" "$STAGE/"
 cp "$ROOT/space/app.py" "$ROOT/space/packages.txt" "$ROOT/space/README.md" "$STAGE/"
-printf '\ngradio\n' >> "$STAGE/requirements.txt"
+printf '\ngradio\nspaces\n' >> "$STAGE/requirements.txt"
 
 hf upload "$SPACE" "$STAGE" . --repo-type=space --commit-message "Deploy flam"
