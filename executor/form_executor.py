@@ -20,6 +20,7 @@ from playwright.async_api import Browser, Locator, Page, Playwright, async_playw
 
 from executor.confirm import wait_for_confirmation
 from executor.knowledge_base import load_platform_config
+from net_guard import guard_page
 
 if TYPE_CHECKING:
     from generator.answer_generator import AnswerGenerator
@@ -102,6 +103,7 @@ class FormExecutor:
         nav_type = config.get("navigation", {}).get("type", "standard")
 
         page = await self._browser.new_page()
+        await guard_page(page)
         try:
             logger.info("Navigating to %s (%s)", form_url, platform_id)
             await page.goto(form_url, wait_until="domcontentloaded", timeout=35_000)
