@@ -731,7 +731,8 @@ async def _run_email(update, say, status, user_id, app_id, to_email, text, ctx, 
     except Exception as exc:
         logger.error("Email draft failed: %s", exc, exc_info=True)
         await mark_failed(app_id, str(exc))
-        why = "the AI key isn't set up" if "GROQ_API_KEY" in str(exc) else "the AI call failed"
+        why = ("the AI key isn't set up" if "GROQ_API_KEY" in str(exc)
+               else str(exc) if isinstance(exc, llm.DailyLimitError) else "the AI call failed")
         await say(f"❌ Couldn't write the email ({why}). Send the post again to retry.")
         return
 
