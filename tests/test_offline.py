@@ -20,11 +20,11 @@ from intake.post import PostInfo
 
 
 def test_classifier():
-    post = ('Looking for AI engineers in my team at Amazon. Mail me at rohit.mehta [at] amazon [dot] com '
+    post = ('Looking for AI engineers in my team at Amazon. Mail me at rohit.mehta [at] example [dot] com '
             'with subject "AI Engineer - Name".')
-    assert find_application_channel(post) == ("email_application", "rohit.mehta@amazon.com")
+    assert find_application_channel(post) == ("email_application", "rohit.mehta@example.com")
     assert find_application_channel("Send CV to jobs@acme.io.")[1] == "jobs@acme.io"      # trailing dot
-    assert find_application_channel("ping me  priya @ startup.in")[1] == "priya@startup.in"  # OCR spacing
+    assert find_application_channel("ping me  priya @ example.in")[1] == "priya@example.in"  # OCR spacing
     assert find_application_channel("Apply https://forms.gle/abc123 or hr@x.com")[0] == "google_forms"
     assert find_application_channel("see https://www.linkedin.com/jobs/view/1")[0] is None   # login-walled
     assert find_application_channel("Join https://acme.com/careers/42")[0] == "custom_career_page"
@@ -64,7 +64,7 @@ def test_fact_routing():
 def test_generator_facts_and_no_guessing():
     g = AnswerGenerator()
     ctx = {
-        "resume": "Jane Doe\njane@x.com +91-9310104862 linkedin.com/in/jane github.com/jane",
+        "resume": "Jane Doe\njane@x.com +91-90000-00000 linkedin.com/in/jane github.com/jane",
         "linkedin": "LONG pasted LinkedIn profile text",
         "github": "• repoA (Py): desc",
         "structured_facts": json.dumps({"name": "Jane Doe", "college": "NIT Trichy"}),
@@ -153,6 +153,52 @@ def test_db_dedup_and_retry():
             assert idem._strip_url("https://a.com/jobs/?gh_jid=77&utm_source=x#f") == "https://a.com/jobs?gh_jid=77"
 
     asyncio.run(go())
+
+
+def test_job_queue():
+    from bot import job_queue
+    from bot.handlers import _yc_blocks
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["CAREER_OPS_DIR"] = d
+        (Path(d) / "data").mkdir()
+        job_queue.queue_path().write_text(
+            "status\tadded\tkind\tcompany\trole\turl\tlocation\tpay\tnote\n"
+            "queued\t2026-11-29\tform\tAtlan\tAI Builder\thttps://jobs.ashbyhq.com/atlan/1\tRemote India\t\t\n"
+            "next-week\t2026-11-29\tyc\tPeakflo\tFDE\thttps://ycombinator.com/x\tRemote\t\tHi Mrinal <3 & co\n"
+            "queued\t2026-11-29\temail\tMetaLabs\tAgentic AI\tmailto-post\tHyderabad\t\tsend it to careers@grabon.in\n",
+            encoding="utf-8")
+        assert [r["company"] for r in job_queue.queued()] == ["Atlan", "MetaLabs"]
+        text = job_queue.as_post_text(job_queue.queued()[0])
+        assert find_application_channel(text) == ("custom_career_page", "https://jobs.ashbyhq.com/atlan/1")
+        assert find_application_channel(job_queue.as_post_text(job_queue.queued()[1]))[0] == "email_application"
+        job_queue.set_status("https://jobs.ashbyhq.com/atlan/1", "sent")
+        job_queue.set_status("https://ycombinator.com/x", "skipped")  # next-week rows can be skipped too
+        assert [r["status"] for r in job_queue.load()] == ["sent", "skipped", "queued"]
+        assert "&lt;3 &amp; co" in "".join(_yc_blocks(PostInfo(role="FDE", company="Peakflo"), "u", "Hi Mrinal <3 & co"))
+        os.environ.pop("CAREER_OPS_DIR")
+
+
+def test_net_guard_blocks_private_hosts():
+    from net_guard import is_public_url
+    async def go():
+        for bad in ("http://127.0.0.1:7860", "http://169.254.169.254/latest/meta-data", "http://10.0.0.5/?notion.so",
+                    "http://[::1]/", "file:///etc/passwd", "javascript:alert(1)"):
+            assert not await is_public_url(bad), bad
+        assert await is_public_url("https://8.8.8.8/")
+    asyncio.run(go())
+
+
+def test_bot_starts_and_fails_closed():
+    from telegram.ext import ApplicationBuilder, CommandHandler
+    from bot import handlers
+    app = ApplicationBuilder().token("123:abc").build()
+    for name, fn in handlers._COMMANDS.items():  # raised ValueError before (hyphenated name)
+        app.add_handler(CommandHandler(name, fn))
+    os.environ.pop("ALLOWED_TELEGRAM_IDS", None)
+    assert not handlers._allowed(12345)
+    os.environ["ALLOWED_TELEGRAM_IDS"] = "1, 42"
+    assert handlers._allowed(42) and not handlers._allowed(7)
+    os.environ.pop("ALLOWED_TELEGRAM_IDS")
 
 
 if __name__ == "__main__":

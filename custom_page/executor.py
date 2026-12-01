@@ -26,6 +26,7 @@ from playwright.async_api import Browser, Page, Playwright, async_playwright
 
 from executor.confirm import wait_for_confirmation
 from telemetry.logger import log_event
+from net_guard import guard_page
 
 if TYPE_CHECKING:
     from generator.answer_generator import AnswerGenerator
@@ -156,6 +157,9 @@ _SCAN_JS = r"""
 """
 
 
+_MAX_FIELDS = 40  # real application forms are far smaller; caps LLM calls per page
+
+
 class CustomPageExecutor:
     def __init__(self) -> None:
         self._playwright: Playwright | None = None
@@ -189,6 +193,7 @@ class CustomPageExecutor:
     ) -> tuple[Page, list[dict], list[str]]:
         assert self._browser is not None, "Call start() first."
         page = await self._browser.new_page()
+        await guard_page(page)
         try:
             logger.info("Navigating to career page: %s", page_url)
             await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
@@ -199,6 +204,7 @@ class CustomPageExecutor:
 
             scan: dict[str, Any] = await page.evaluate(_SCAN_JS)
             fields: list[dict] = [f for f in scan["fields"] if f["field_type"] != "unsupported" or f["label"]]
+            fields = fields[:_MAX_FIELDS]
             if not fields:
                 raise RuntimeError(
                     "I couldn't find an application form on that page. It may be a job description page "

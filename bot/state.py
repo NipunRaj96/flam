@@ -29,6 +29,7 @@ class PendingApplication:
     post: Any = None                     # intake.post.PostInfo
     notes: list[str] = field(default_factory=list)
     warned: bool = False                 # user has seen the 'some answers are empty' warning
+    queue_url: str = ""                  # set when this came from the career-ops queue (/jobs)
 
 
 _pending: dict[int, PendingApplication] = {}

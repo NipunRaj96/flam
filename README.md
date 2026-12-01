@@ -53,6 +53,7 @@ MAX_DAILY_SUBMISSIONS=20
 | `/template` | Set how your answers should sound |
 | `/edit <n> <answer>` | Change answer *n* in the preview (`/edit subject …` / `/edit body …` for email) |
 | `/approve` · `/cancel` | Submit or discard the pending application |
+| `/jobs` | Work through the jobs career-ops queued for you, one preview at a time |
 | `/status` · `/history` · `/logs` | What it knows · past applications · telemetry |
 
 ## Layout
@@ -69,6 +70,10 @@ context/        resume, GitHub and LinkedIn store, structured facts
 idempotency.py  duplicate guard, rate limit, application lifecycle
 tests/          python -m tests.test_offline  (no network needed)
 ```
+
+## Job queue (career-ops)
+
+A nightly [career-ops](https://github.com/career-ops-hq/career-ops) search appends ranked jobs to `<CAREER_OPS_DIR>/data/flam-queue.tsv` (default `~/Playground/job-search/career-ops`). At 9:00 (`NUDGE_HOUR`) flam tells you how many are waiting; `/jobs` opens them one at a time, and each `/approve` or `/cancel` moves to the next. YC roles show a ready-to-paste founder note, since Work at a Startup needs your login. Every confirmed submission, queued or sent by hand, is also logged to the career-ops tracker.
 
 ## Safety
 

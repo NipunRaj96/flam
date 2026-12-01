@@ -16,6 +16,7 @@ import logging
 import os
 import signal
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,7 @@ from dotenv import load_dotenv
 from telegram import BotCommand, Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
-from bot import handlers, state
+from bot import handlers, job_queue, state
 from custom_page.executor import CustomPageExecutor
 from db.session import create_tables, init_db
 from email_service.router import EmailApplicationService
@@ -40,6 +41,8 @@ logging.basicConfig(
     level=logging.INFO,
     stream=sys.stdout,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include the bot token in the URL
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 _ENV_PATH = _PROJECT_ROOT / "secrets" / ".env"
@@ -52,6 +55,7 @@ _MENU = [
     ("fact", "Set facts like notice period or CTC"),
     ("template", "Set how your answers sound"),
     ("edit", "Change an answer in the preview"),
+    ("jobs", "Work through the jobs career-ops found"),
     ("approve", "Submit the pending application"),
     ("cancel", "Discard the pending application"),
     ("status", "What I know about you"),
@@ -70,6 +74,25 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
 
 
+async def _morning_nudge(bot) -> None:
+    """Once a day (NUDGE_HOUR, default 9, local time) say how many queued jobs are waiting."""
+    hour = int(os.getenv("NUDGE_HOUR", "9"))
+    ids = [x.strip() for x in os.getenv("ALLOWED_TELEGRAM_IDS", "").split(",") if x.strip()]
+    while True:
+        now = datetime.now()
+        nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        # ponytail: plain sleep, so if the Mac sleeps through 9:00 the nudge comes late; fine for a reminder
+        await asyncio.sleep((nxt - now).total_seconds())
+        n = len(job_queue.queued())
+        for uid in ids if n else []:
+            try:
+                await bot.send_message(int(uid), f"☀️ {n} job(s) waiting in your queue. Send /jobs to start.")
+            except Exception as exc:
+                logger.warning("Morning nudge failed: %s", exc)
+
+
 async def main() -> None:
     load_dotenv(dotenv_path=_ENV_PATH)
     setup_telemetry()
@@ -81,8 +104,9 @@ async def main() -> None:
     if not os.getenv("GROQ_API_KEY"):
         logger.warning("GROQ_API_KEY is not set: answers, email drafts and screenshot reading will not work.")
     if not os.getenv("ALLOWED_TELEGRAM_IDS", "").strip():
-        logger.warning("ALLOWED_TELEGRAM_IDS is not set: ANYONE who finds this bot can use it. "
-                       "Add your Telegram user id to secrets/.env.")
+        logger.error("ALLOWED_TELEGRAM_IDS is not set. Add your Telegram user id to secrets/.env "
+                     "so only you can use this bot.")
+        sys.exit(1)
 
     init_db(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./flam.db"))
     await create_tables()
@@ -106,7 +130,6 @@ async def main() -> None:
 
     for name, fn in handlers._COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
-    app.add_handler(CommandHandler("add-mail-auth", handlers.handle_add_mail_auth))
     app.add_handler(MessageHandler(filters.PHOTO, handlers.handle_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, handlers.handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.handle_message))
@@ -118,14 +141,16 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
+        except (NotImplementedError, RuntimeError, ValueError):  # not the main thread (Space app.py)
             pass
 
     try:
         await app.initialize()
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
+        nudge = asyncio.create_task(_morning_nudge(app.bot))
         await stop_event.wait()
+        nudge.cancel()
     finally:
         logger.info("Shutting down")
         await app.updater.stop()

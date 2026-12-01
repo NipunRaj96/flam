@@ -19,6 +19,8 @@ from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
+
+from net_guard import check_redirect
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -65,7 +67,8 @@ def _strip_url(url: str) -> str:
 async def resolve_canonical_url(url: str) -> str:
     """Follow redirects (forms.gle -> docs.google.com) and drop tracking params."""
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10,
+                                     event_hooks={"request": [check_redirect]}) as client:
             resp = await client.head(url)
             if resp.status_code in (403, 405, 501):
                 resp = await client.get(url)

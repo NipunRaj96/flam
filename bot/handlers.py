@@ -27,7 +27,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from bot import state
+from bot import job_queue, state
 from bot.state import PendingApplication
 from classifier.link import find_application_channel, pick_apply_email
 from context.github import fetch_github_profile_data
@@ -70,7 +70,7 @@ from telemetry.logger import get_recent_logs, get_telemetry_summary, log_event
 logger = logging.getLogger(__name__)
 
 _ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = _ROOT / "data"          # saved resume PDFs (gitignored)
+DATA_DIR = Path(os.getenv("FLAM_DATA_DIR", _ROOT / "data"))  # saved resume PDFs (gitignored)
 TMP_DIR = _ROOT / "temp"
 
 _form_executor: Optional[FormExecutor] = None
@@ -112,7 +112,7 @@ def esc(text: object) -> str:
 def _allowed(user_id: int) -> bool:
     raw = os.getenv("ALLOWED_TELEGRAM_IDS", "").strip()
     if not raw:
-        return True  # open until configured; main.py warns at startup
+        return False  # closed until configured; main.py refuses to start without it
     return str(user_id) in {x.strip() for x in raw.split(",") if x.strip()}
 
 
@@ -211,7 +211,8 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/template - how your answers should sound\n\n"
         "<b>While applying</b>\n"
         "/edit &lt;n&gt; &lt;answer&gt; - change an answer in the preview\n"
-        "/approve - submit · /cancel - discard\n\n"
+        "/approve - submit · /cancel - discard\n"
+        "/jobs - work through the jobs career-ops found for you, one at a time\n\n"
         "/status - what I know about you · /history - past applications"
     ))
 
@@ -234,8 +235,6 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         shown = ", ".join(f"{k.replace('_', ' ')}: {v[:40]}" for k, v in facts.items() if k not in ("about", "skills"))
         lines.append(f"\n🧾 <b>Facts</b>\n{esc(shown)}")
     lines.append("\n🎨 <b>Style:</b> " + (esc(tmpl[:200]) if tmpl else "default (plain and direct)"))
-    if not os.getenv("ALLOWED_TELEGRAM_IDS", "").strip():
-        lines.append("\n⚠️ Anyone can use this bot. Set ALLOWED_TELEGRAM_IDS in secrets/.env.")
     await _reply(update, "\n".join(lines))
 
 
@@ -732,6 +731,10 @@ async def handle_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _reply(update, f"Pick a number from 1 to {len(pending.filled_fields)}.")
         return
     f = pending.filled_fields[int(target) - 1]
+    if pending.platform == "yc_note":  # no live page, just the text you paste
+        f["value"] = value
+        await _send_blocks(update, None, _yc_blocks(pending.post, pending.form_url, value))
+        return
     try:
         ex = (_custom_page_executor or CustomPageExecutor()) if pending.platform == "custom_career_page" \
             else (_form_executor or FormExecutor())
@@ -774,6 +777,13 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             receipt = await svc.record_receipt(chat_id, pending.email_draft, app_id)
             await mark_submitted(app_id, receipt, confirmed=True)
             await _edit(status, f"✅ Logged as applied: <code>{esc(pending.email_draft['to_email'])}</code>")
+            await _after_done(update, pending, "sent", "email")
+            return
+
+        if pending.platform == "yc_note":
+            await mark_submitted(app_id, "", confirmed=True)
+            await _edit(status, "✅ Logged as applied on Work at a Startup.")
+            await _after_done(update, pending, "sent", "YC note")
             return
 
         if pending.platform == "custom_career_page":
@@ -803,6 +813,10 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 pass
         await mark_failed(app_id, str(exc))
         await _edit(status, f"❌ <b>Submission failed</b>\n{esc(exc)}\n\nSend the post again to retry.")
+        await _after_done(update, pending, "failed")
+        return
+
+    await _after_done(update, pending, "sent", "form" if confirmed else "form, submit not confirmed")
 
 
 @authorized
@@ -820,6 +834,85 @@ async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             pass
     await mark_cancelled(pending.application_id)
     await _reply(update, "🚫 Discarded. Send the post again any time to retry.")
+    await _after_done(update, pending, "skipped")
+
+
+# ---------------------------------------------------------------------------
+# /jobs: the career-ops queue
+# ---------------------------------------------------------------------------
+
+@authorized
+async def handle_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if state.has_pending(_chat_id(update)):
+        await _reply(update, "⚠️ Finish the application on screen first: /approve or /cancel.")
+        return
+    rows = job_queue.load()
+    later = sum(1 for r in rows if r["status"] == "next-week")
+    await _reply(update, f"📥 <b>{len(job_queue.queued())} job(s) in your queue</b>"
+                 + (f" · {later} YC role(s) held for next week" if later else ""))
+    await _start_next(update)
+
+
+async def _start_next(update: Update) -> None:
+    """Open the next queued job. Jobs that can't be prepared are skipped, with flam's reason shown."""
+    chat_id = _chat_id(update)
+    for item in job_queue.queued():
+        if state.has_pending(chat_id):
+            return
+        head = " at ".join(x for x in (item["role"], item["company"]) if x) or item["url"]
+        await _reply(update, f"➡️ Next: <b>{esc(head)}</b> ({len(job_queue.queued())} left)")
+        if item["kind"] == "yc":
+            await _start_yc(update, item)
+        else:
+            await _handle_post(update, job_queue.as_post_text(item))
+        pending = state.get(chat_id)
+        if pending:
+            pending.queue_url = item["url"]
+            return
+        job_queue.set_status(item["url"], "skipped")
+    await _reply(update, "🎉 Queue is empty. Tonight's search will add more.")
+
+
+async def _start_yc(update: Update, item: dict) -> None:
+    """YC roles go through Work at a Startup, which needs your login, so flam shows the
+    founder note (written by the nightly search) for you to paste, then logs it on /approve."""
+    chat_id = _chat_id(update)
+    user = await get_or_create_user(chat_id)
+    post = PostInfo(role=item["role"], company=item["company"])
+    jd_hash = stable_jd_hash(post.company, post.role, item["url"])
+    if await check_duplicate(user.id, jd_hash, item["url"], by_form_only=True):
+        await _reply(update, "⚠️ Already applied to this one. Skipping.")
+        return
+    app = await create_application(user.id, jd_hash, item["url"], "yc_note", post.role, post.company)
+    if app is None:
+        return
+    await mark_pending_approval(app.id)
+    note = item["note"]
+    state.store(chat_id, PendingApplication(
+        application_id=app.id, form_url=item["url"], platform="yc_note", jd_hash=jd_hash,
+        form_id=item["url"], post=post, queue_url=item["url"],
+        filled_fields=[{"question": "Note to the founder", "value": note, "field_type": "text"}],
+    ))
+    await _send_blocks(update, None, _yc_blocks(post, item["url"], note))
+
+
+def _yc_blocks(post: PostInfo, url: str, note: str) -> list[str]:
+    return [
+        f"🟠 <b>YC application</b> - {esc(post.headline())}\n<code>{esc(url)}</code>",
+        f"<pre>{esc(note)}</pre>",
+        "Open the link, click Apply, paste the note and send it.\n"
+        "Then /approve to log it · /edit 1 &lt;new note&gt; to change it · /cancel to skip",
+    ]
+
+
+async def _after_done(update: Update, pending: PendingApplication, outcome: str, how: str = "") -> None:
+    """Log sent applications to career-ops, update the queue row, and open the next job."""
+    post = pending.post or PostInfo()
+    if outcome == "sent":
+        await job_queue.log_to_tracker(post.company, post.role, pending.queue_url or pending.form_url, how)
+    if pending.queue_url:
+        job_queue.set_status(pending.queue_url, outcome)
+        await _start_next(update)
 
 
 _COMMANDS.update({
@@ -827,5 +920,5 @@ _COMMANDS.update({
     "github": handle_update_github, "linkedin": handle_linkedin, "template": handle_template,
     "fact": handle_fact, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
     "history": handle_history, "logs": handle_logs, "approve": handle_approve,
-    "cancel": handle_cancel, "edit": handle_edit,
+    "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs,
 })
