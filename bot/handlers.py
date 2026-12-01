@@ -14,7 +14,9 @@ unescaped '.' or '-' makes Telegram reject the whole message.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
+import json
 import logging
 import os
 import re
@@ -213,7 +215,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/edit &lt;n&gt; &lt;answer&gt; - change an answer in the preview\n"
         "/approve - submit · /cancel - discard\n"
         "/jobs - work through the jobs career-ops found for you, one at a time\n\n"
-        "/status - what I know about you · /history - past applications"
+        "/profile - see your saved resume, GitHub and LinkedIn · /history - past applications"
     ))
 
 
@@ -226,16 +228,76 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     tmpl = await get_template(user.id)
     facts = get_facts(ctx)
 
-    lines = ["📊 <b>What I know about you</b>\n"]
-    lines.append(f"{'✅' if TYPE_RESUME in ctx else '❌'} Resume" + (f" ({len(ctx[TYPE_RESUME])} characters)" if TYPE_RESUME in ctx else " - use /upload"))
-    lines.append(f"{'✅' if TYPE_GITHUB in ctx else '❌'} GitHub projects" + ("" if TYPE_GITHUB in ctx else " - use /update_github"))
-    lines.append(f"{'✅' if TYPE_LINKEDIN in ctx else '⚪'} LinkedIn" + ("" if TYPE_LINKEDIN in ctx else " (optional) - use /linkedin"))
-    lines.append(f"{'✅' if _resume_path(user.id).exists() else '⚪'} Resume PDF for file uploads")
+    lines = ["📊 <b>What I know about you</b>\n"] + _profile_lines(ctx)
+    pdf = _resume_path(user.id)
+    lines.append(f"{'✅' if pdf.exists() else '⚪'} Resume PDF for file uploads")
     if facts:
         shown = ", ".join(f"{k.replace('_', ' ')}: {v[:40]}" for k, v in facts.items() if k not in ("about", "skills"))
         lines.append(f"\n🧾 <b>Facts</b>\n{esc(shown)}")
     lines.append("\n🎨 <b>Style:</b> " + (esc(tmpl[:200]) if tmpl else "default (plain and direct)"))
     await _reply(update, "\n".join(lines))
+    if pdf.exists():
+        await _send_resume_image(update, pdf)
+
+
+_LINKEDIN_RE = re.compile(r"linkedin\.com/in/[\w%-]+", re.IGNORECASE)
+_GITHUB_USER_RE = re.compile(r"github\.com/([A-Za-z0-9-]+)", re.IGNORECASE)
+
+
+def _profile_lines(ctx: dict) -> list[str]:
+    """One line per source, showing what is actually saved rather than just ✅."""
+    resume, linkedin = ctx.get(TYPE_RESUME, ""), ctx.get(TYPE_LINKEDIN, "")
+    out = []
+
+    if resume:
+        first = next((ln.strip() for ln in resume.splitlines() if ln.strip()), "")
+        out.append(f"✅ <b>Resume</b> ({len(resume)} characters): {esc(first[:60])}")
+    else:
+        out.append("❌ <b>Resume</b> - use /upload")
+
+    try:
+        repos = json.loads(ctx.get(TYPE_GITHUB) or "[]")
+    except ValueError:
+        repos = []
+    if repos:
+        m = _GITHUB_USER_RE.search(repos[0].get("url", ""))
+        who = f"github.com/{m.group(1)}" if m else "GitHub"
+        names = ", ".join(r.get("name", "") for r in repos[:6]) + (f" +{len(repos) - 6} more" if len(repos) > 6 else "")
+        out.append(f"✅ <b>{esc(who)}</b> ({len(repos)} repos): {esc(names)}")
+    else:
+        m = _GITHUB_USER_RE.search(resume)
+        hint = f" (your resume mentions {esc(m.group(1))})" if m else ""
+        out.append(f"❌ <b>GitHub</b> - use /update_github &lt;username&gt;{hint}")
+
+    url = _LINKEDIN_RE.search(linkedin) or _LINKEDIN_RE.search(resume)
+    url_txt = esc(url.group(0)) if url else ""
+    if linkedin:
+        snippet = " ".join(linkedin.split())[:80]
+        out.append(f"✅ <b>LinkedIn</b>{' ' + url_txt if url_txt else ''}: {esc(snippet)}…")
+    elif url_txt:
+        out.append(f"⚪ <b>LinkedIn</b> {url_txt} (from your resume; paste your profile text with /linkedin for better answers)")
+    else:
+        out.append("⚪ <b>LinkedIn</b> (optional) - use /linkedin")
+    return out
+
+
+async def _send_resume_image(update: Update, pdf: Path) -> None:
+    """Send page 1 of the saved resume as a picture, so you can see exactly what forms will get."""
+    def render() -> tuple[bytes, int]:
+        import io
+        import pdfplumber
+        with pdfplumber.open(str(pdf)) as doc:
+            buf = io.BytesIO()
+            doc.pages[0].to_image(resolution=130).save(buf, format="PNG")
+            return buf.getvalue(), len(doc.pages)
+    try:
+        png, pages = await asyncio.to_thread(render)
+        more = f" (page 1 of {pages})" if pages > 1 else ""
+        await update.effective_chat.send_photo(photo=png, caption=f"📄 Your saved resume{more}")
+    except Exception as exc:  # a picture is a nicety; fall back to the file itself
+        logger.warning("Resume render failed: %s", exc)
+        with open(pdf, "rb") as f:
+            await update.effective_chat.send_document(document=f, filename="resume.pdf", caption="📄 Your saved resume")
 
 
 @authorized
@@ -322,7 +384,6 @@ async def handle_update_github(update: Update, context: ContextTypes.DEFAULT_TYP
         await _edit(status, "❌ That account has no public original repositories.")
         return
 
-    import json
     user = await get_or_create_user(chat_id)
     await upsert_context(user.id, TYPE_GITHUB, json.dumps(repos))
     names = ", ".join(r["name"] for r in repos[:6])
@@ -919,6 +980,6 @@ _COMMANDS.update({
     "start": handle_start, "upload": handle_upload, "update_github": handle_update_github,
     "github": handle_update_github, "linkedin": handle_linkedin, "template": handle_template,
     "fact": handle_fact, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
-    "history": handle_history, "logs": handle_logs, "approve": handle_approve,
+    "history": handle_history, "profile": handle_status, "logs": handle_logs, "approve": handle_approve,
     "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs,
 })

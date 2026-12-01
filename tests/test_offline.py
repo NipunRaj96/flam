@@ -201,6 +201,19 @@ def test_bot_starts_and_fails_closed():
     os.environ.pop("ALLOWED_TELEGRAM_IDS")
 
 
+def test_profile_shows_saved_content():
+    from bot.handlers import _profile_lines
+    ctx = {
+        "resume": "Jane Doe\njane@x.com github.com/jane-d linkedin.com/in/jane-doe",
+        "github": json.dumps([{"name": f"r{i}", "url": f"https://github.com/jane-d/r{i}"} for i in range(8)]),
+    }
+    out = "\n".join(_profile_lines(ctx))
+    assert "Jane Doe" in out and "github.com/jane-d" in out and "r0, r1" in out and "+2 more" in out
+    assert "linkedin.com/in/jane-doe" in out and "from your resume" in out  # no pasted LinkedIn text yet
+    assert "use /upload" in "\n".join(_profile_lines({}))
+    assert "&lt;" in "\n".join(_profile_lines({"resume": "<b>x</b>"}))  # escaped for Telegram HTML
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
