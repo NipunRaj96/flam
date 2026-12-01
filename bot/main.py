@@ -58,6 +58,7 @@ _MENU = [
     ("jobs", "Work through the jobs career-ops found"),
     ("approve", "Submit the pending application"),
     ("cancel", "Discard the pending application"),
+    ("profile", "See your saved resume, GitHub and LinkedIn"),
     ("status", "What I know about you"),
     ("history", "Recent applications"),
 ]
