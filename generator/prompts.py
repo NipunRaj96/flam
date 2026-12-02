@@ -17,7 +17,8 @@ _AVOID = (
     "leverage, utilize, spearhead, synergy, cutting-edge, state-of-the-art, robust, seamless, "
     "dynamic, fast-paced, proven track record, results-driven, team player, hit the ground running, "
     "deep dive, delve, aligns, align with, \"my background in\", \"my experience in\", \"I am confident\", "
-    "\"clean, maintainable\", high-stakes, real-world impact, \"I am writing to\", \"I believe I would be a great fit\""
+    "\"clean, maintainable\", high-stakes, real-world impact, \"I'd love to\", \"exactly what I want\", "
+    "\"made me smile\", honestly, \"the reason I'm writing\", \"I am writing to\", \"I believe I would be a great fit\""
 )
 
 SYSTEM_PROMPT = """\

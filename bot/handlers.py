@@ -232,7 +232,7 @@ def _chat_id(update: Update) -> int:
 
 
 # ---------------------------------------------------------------------------
-# /start /status /history /logs
+# /start /profile (/status) /history /logs
 # ---------------------------------------------------------------------------
 
 @authorized
@@ -280,8 +280,8 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _send_resume_image(update, pdf)
 
 
-_KNOWN_FACTS = set(_FACT_HINT) | {"name", "email", "phone", "college", "degree", "graduation_year",
-                                   "linkedin", "github", "portfolio", "gender_pronouns"}
+_KNOWN_FACTS = set(_FACT_HINT) | {"name", "email", "phone", "college", "degree", "graduation_year", "cgpa",
+                                   "linkedin", "github", "portfolio", "passport", "gender_pronouns"}
 _LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} ")           # real log lines; traceback frames don't start with a date
 _PATH_RE = re.compile(r"(?:/[\w.@-]+)+/([\w.@-]+)")     # /app/temp/x.pdf -> x.pdf
 _LINKEDIN_RE = re.compile(r"linkedin\.com/in/[\w%-]+", re.IGNORECASE)
@@ -502,30 +502,56 @@ async def handle_fact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         shown = "\n".join(f"<code>{esc(k)}</code>: {esc(v[:80])}" for k, v in facts.items() if k not in ("about", "skills"))
         await _reply(update, (
             "🧾 <b>Your facts</b> (used for plain questions)\n" + (shown or "none yet") +
-            "\n\nSet: <code>/fact notice_period 30 days</code>\nRemove: <code>/fact notice_period -</code>\n"
+            "\n\nSet: <code>/fact notice_period 30 days</code>\n"
+            "Several at once: <code>/fact notice_period 30 days, expected_ctc 15 LPA, location Noida, India</code>\n"
+            "Remove: <code>/fact notice_period -</code>\n"
             "Useful keys: notice_period, current_ctc, expected_ctc, years_experience, location, relocate, work_authorization"
         ))
         return
 
-    args = [a.lower() for a in context.args]
-    n = next((k for k in (3, 2) if len(args) > k and "_".join(args[:k]).replace("-", "_") in _KNOWN_FACTS), 1)
-    key = re.sub(r"[\s-]+", "_", "_".join(args[:n]).strip())  # "/fact notice period 30 days" -> notice_period
-    value = " ".join(context.args[n:]).strip()
-    if key in ("about", "skills"):
-        await _reply(update, "Skills and the About summary come from your resume. Update them by sending a new resume with /upload.")
-        return
-    if not value:
-        await _reply(update, "Usage: <code>/fact key value</code>, e.g. <code>/fact notice_period 30 days</code>")
-        return
-    if value == "-":
-        if key not in get_facts(await get_context(user.id)):
-            await _reply(update, f"There's no fact called <code>{esc(key)}</code>. Send /fact to see yours.")
-            return
-        await set_user_fact(user.id, key, "")
-        await _reply(update, f"🗑 Removed <code>{esc(key)}</code>.")
-    else:
-        await set_user_fact(user.id, key, value)
-        await _reply(update, f"✅ <code>{esc(key)}</code> = {esc(value[:300])}" + ("…" if len(value) > 300 else ""))
+    raw = re.sub(r"^\s*[/\\]fact(@\w+)?\b", "", update.effective_message.text or "", flags=re.I).strip()
+    existing = get_facts(await get_context(user.id))
+    out = []
+    for key, value in _parse_facts(raw or " ".join(context.args)):
+        if key in ("about", "skills"):
+            out.append("ℹ️ Skills and the About summary come from your resume. Send a new resume with /upload to change them.")
+        elif not value:
+            out.append(f"⚠️ <code>{esc(key)}</code> needs a value, e.g. <code>/fact notice_period 30 days</code>")
+        elif value == "-":
+            if key in existing:
+                await set_user_fact(user.id, key, "")
+                out.append(f"🗑 Removed <code>{esc(key)}</code>.")
+            else:
+                out.append(f"There's no fact called <code>{esc(key)}</code>. Send /fact to see yours.")
+        else:
+            await set_user_fact(user.id, key, value)
+            out.append(f"✅ <code>{esc(key)}</code> = {esc(value[:300])}" + ("…" if len(value) > 300 else ""))
+    await _send_blocks(update, None, ["\n".join(out)])
+
+
+def _fact_key(words: list[str]) -> tuple[str, int]:
+    """Key at the start of a segment: a known multi-word key ("notice period") or the first word."""
+    low = [w.lower() for w in words]
+    for n in (3, 2, 1):
+        if len(low) >= n and "_".join(low[:n]).replace("-", "_") in _KNOWN_FACTS:
+            return "_".join(low[:n]).replace("-", "_"), n
+    return re.sub(r"[\s-]+", "_", low[0]) if low else "", 1
+
+
+def _parse_facts(text: str) -> list[tuple[str, str]]:
+    """"notice_period 30 days, expected ctc 15 LPA, location Noida, India" -> three facts.
+    A comma starts a new fact only when a known key follows it, so "Noida, India" stays one value."""
+    pairs: list[list[str]] = []
+    for seg in re.split(r"[,;\n]", text):
+        words = seg.split()
+        if not words:
+            continue
+        key, n = _fact_key(words)
+        if pairs and _fact_key(words)[0] not in _KNOWN_FACTS:
+            pairs[-1][1] = f"{pairs[-1][1]}, {seg.strip()}" if pairs[-1][1] else seg.strip()
+            continue
+        pairs.append([key, " ".join(words[n:])])
+    return [(k, v.strip()) for k, v in pairs]
 
 
 @authorized
