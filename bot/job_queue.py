@@ -60,7 +60,11 @@ def set_status(url: str, status: str) -> None:
         w = csv.DictWriter(f, fieldnames=COLUMNS, delimiter="\t", lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
-    tmp.replace(path)  # atomic, so a nightly append never sees half a file
+    try:
+        tmp.replace(path)  # atomic, so a nightly append never sees half a file
+    except OSError:  # some mounted storage can't rename; write in place instead
+        path.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+        tmp.unlink(missing_ok=True)
 
 
 def as_post_text(item: dict) -> str:

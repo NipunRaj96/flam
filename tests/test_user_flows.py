@@ -68,6 +68,24 @@ def _server():
     return srv
 
 
+def _tiny_pdf(path: Path, lines: list[str]) -> None:
+    """A real one-page PDF with text, written by hand (no PDF library needed)."""
+    body = "BT /F1 10 Tf 40 800 Td 12 TL " + " ".join(f"({l}) '" for l in lines) + " ET"
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
+            "/Resources << /Font << /F1 5 0 R >> >> >>",
+            f"<< /Length {len(body)} >>\nstream\n{body}\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offs = "%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010d} 00000 n \n" for o in offs)
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    path.write_bytes(out.encode("latin-1"))
+
+
 def text(sent) -> str:
     return Flam.show(sent)
 
@@ -112,6 +130,32 @@ async def main():
     assert "doesn't look like a resume" in text(await bot.say("https://boards.greenhouse.io/acme/jobs/1"))
     assert "doesn't look like a resume" in text(await bot.say("hi"))
     assert "Resume saved" in text(await bot.say(RESUME_TEXT))
+
+    # the Space keeps resumes on another disk, where renames fail (Errno 18): upload must still work
+    import errno
+    import os as _os
+    import tempfile
+    real_rename, real_replace = _os.rename, _os.replace
+
+    def cross_device(src, dst, *a, **k):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+    pdf = Path(tempfile.mkdtemp()) / "resume.pdf"
+    _tiny_pdf(pdf, RESUME_TEXT.replace("(", "").replace(")", "").split("\n") + ["x" * 60] * 3)
+    _os.rename = _os.replace = cross_device
+    try:
+        await bot.say("/upload")
+        assert "Resume saved" in text(await bot.send_pdf(pdf)), "PDF upload broke across disks"
+    finally:
+        _os.rename, _os.replace = real_rename, real_replace
+    assert (handlers.DATA_DIR / "resume_1.pdf").exists()
+
+    # LinkedIn: the profile's own "Save to PDF" goes to LinkedIn, not over the resume
+    li = pdf.with_name("Profile.pdf")
+    _tiny_pdf(li, ["Jane Doe", "linkedin.com/in/jane-doe", "About", "I build tools that cut manual work."] + ["Experience at Acme " * 4] * 3)
+    await bot.say("/linkedin")
+    assert "LinkedIn saved" in text(await bot.send_pdf(li))
+    prof = text(await bot.say("/profile"))
+    assert "LinkedIn linkedin.com/in/jane-doe" in prof and "Resume (" in prof, prof
 
     # /fact: multi-word keys, reserved keys, honest removal
     assert "notice_period" in text(await bot.say("/fact notice period 30 days"))
