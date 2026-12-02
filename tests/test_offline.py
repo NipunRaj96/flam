@@ -261,6 +261,14 @@ def test_llm_router_failover():
     importlib.reload(llm)
 
 
+def test_jargon_check():
+    from generator.humanize import find_jargon
+    assert find_jargon("I leveraged robust pipelines in a fast-paced team.") == ["leveraged", "robust", "fast-paced"]
+    assert find_jargon("I built a scalable queue.", allowed="We need scalable systems") == []  # the post uses it
+    assert find_jargon("I built a tool that cut setup time by 96%.") == []
+    assert find_jargon("It loads dynamically.") == []  # "dynamically" is fine, "dynamic" the buzzword is not
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
