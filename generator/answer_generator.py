@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Optional
 from context.resume import regex_facts
 from context.store import get_facts
 from generator import llm
-from generator.humanize import clean_answer, limit_words, parse_limit
+from generator.humanize import clean_answer, find_jargon, limit_words, parse_limit, rewrite_plain
 from generator.prompts import build_choice_prompt, build_user_prompt, system_with_template
 
 if TYPE_CHECKING:
@@ -328,6 +328,9 @@ class AnswerGenerator:
             return _manual("Your profile has nothing that honestly answers this. Write it yourself.")
 
         text = clean_answer(raw, field_type, max_chars)
+        jargon = find_jargon(text, jd_text)
+        if jargon:  # one small rewrite loop, only when needed
+            text = clean_answer(await rewrite_plain(text, jargon), field_type, max_chars)
         if max_words:
             text = limit_words(text, max_words)
         if not text:

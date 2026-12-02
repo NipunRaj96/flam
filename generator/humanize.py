@@ -23,6 +23,51 @@ _SWAPS = {
 }
 _SWAP_RE = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(_SWAPS, key=len, reverse=True)) + r")\b", re.IGNORECASE)
 
+# Words that make an application read as corporate or machine-written. The first ones go into
+# the prompt; all of them are checked in code (find_jargon), and an answer that uses one gets a
+# single small rewrite. A word the job post itself uses is allowed.
+JARGON = [
+    "leverage", "utilize", "spearhead", "synergy", "cutting-edge", "state-of-the-art", "robust",
+    "seamless", "dynamic", "fast-paced", "proven track record", "results-driven", "team player",
+    "hit the ground running", "deep dive", "delve", "aligns", "align with", "my background in",
+    "passionate", "excited", "thrilled", "eager", "innovative", "streamline", "empower", "holistic",
+    "synergize", "paradigm", "best-in-class", "world-class", "game-changer", "mission-critical",
+    "impactful", "stakeholders", "deliverables", "value-add", "drive results", "thought leader",
+    "tapestry", "landscape", "ecosystem", "unlock", "harness", "elevate", "foster", "scalable",
+    "orchestrate", "orchestration", "orchestrating", "end-to-end solutions", "high-stakes",
+    "real-world impact", "transformative", "leveraging", "utilizing", "streamlining", "elevating",
+]
+_JARGON_RE = re.compile(r"\b(" + "|".join(re.escape(j) for j in sorted(JARGON, key=len, reverse=True))
+                        + r")(?:s|es|d|ed|ing)?\b", re.IGNORECASE)
+
+
+def find_jargon(text: str, allowed: str = "") -> list[str]:
+    """Jargon words in text, except ones the job post itself uses."""
+    allowed = (allowed or "").lower()
+    found = []
+    for m in _JARGON_RE.finditer(text or ""):
+        root = m.group(1).lower()
+        if root not in allowed and m.group(0).lower() not in found:
+            found.append(m.group(0).lower())
+    return found
+
+
+async def rewrite_plain(text: str, words: list[str]) -> str:
+    """One small model call to replace jargon. Sends only the text (about 200 tokens), not the
+    profile, and keeps the original if the rewrite looks wrong (empty or much longer)."""
+    from generator import llm
+    msg = [{"role": "system", "content": (
+        "Rewrite this job application text in plain everyday words. Replace or drop: " + ", ".join(words)
+        + ". Keep every fact, number, name, link and line break. Add nothing. Output only the text.")},
+        {"role": "user", "content": text}]
+    try:
+        out = await llm.chat(msg, temperature=0.2, max_tokens=len(text) // 3 + 120)
+    except Exception:
+        return text
+    out = (out or "").strip()
+    return out if out and len(out) < len(text) * 1.3 else text
+
+
 _PREFIX_RE = re.compile(r"^\s*(?:here(?:'s| is)[^:\n]*:|answer:|response:)\s*", re.IGNORECASE)
 
 
@@ -36,7 +81,8 @@ _META_RE = re.compile(
     r"\b(my|the|your) (candidate )?profile\b|\b(my|the) resume (says|lists|mentions|shows|does|doesn)|"
     r"\bnot (listed|mentioned|stated|included)\b|"
     r"\b(this|which|that|it|these) (directly )?(matches|aligns|align)\b|\b(match|matches) (the|your|what you)\b|"
-    r"\b(this|these|which) (projects? |experiences? )?(shows?|proves?|demonstrates?)\b",
+    r"\b(this|these|which) (projects? |experiences? )?(shows?|proves?|demonstrates?)\b|"
+    r"\bI list\b|\b(in|on) my skills\b|\bmy work (focuses|is focused)\b",
     re.IGNORECASE,
 )
 _SELF_NEG_RE = re.compile(r"^I (did not|didn't|have not|haven't|do not have|don't have)\b", re.IGNORECASE)
