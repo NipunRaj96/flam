@@ -87,7 +87,7 @@ async def parse_post(text: str) -> PostInfo:
         data = await llm.chat_json(
             [{"role": "system", "content": _SYSTEM},
              {"role": "user", "content": _PROMPT.format(text=text.strip()[:6000])}],
-            temperature=0.0, max_tokens=500,
+            task="public", temperature=0.0, max_tokens=500,
         )
     except Exception as exc:
         logger.warning("Post parsing failed, continuing with regex only: %s", exc)

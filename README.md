@@ -40,7 +40,18 @@ GROQ_API_KEY=...
 ALLOWED_TELEGRAM_IDS=123456789    # your Telegram user id. If empty, ANYONE can use your bot.
 MAX_DAILY_SUBMISSIONS=20
 # GROQ_MODEL=qwen/qwen3.8-27b     # default; the same model reads screenshots
+GEMINI_API_KEY=...                # optional, see "Models" below
 ```
+
+### Models
+
+flam routes each AI call by what it contains. Job posts, screenshots and public GitHub READMEs
+go to Gemini first (`gemini-4-hydrogen`, then `gemini-3.8-flash`, then `gemini-3.5-flash-lite`,
+since Hydrogen is often overloaded), with Groq as backup. Anything that includes your resume or
+answers stays on Groq (`qwen/qwen3.8-27b`), because Google may use free-tier prompts to improve
+its products; Gemini is used for those only when Groq is rate-limited or out of daily quota.
+Short waits are retried, long ones switch models, and when everything is out for the day flam
+says so instead of guessing. `tests/eval_prompts.py` checks answer quality on a real resume.
 
 ## Commands
 

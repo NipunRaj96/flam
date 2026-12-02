@@ -73,7 +73,7 @@ Use "" for anything the resume does not state. Never guess or infer.
 "current_title": current or most recent job title
 "years_experience": only if the resume literally states a number of years of experience (do not work it out from dates), else ""
 "skills": the 12 most important skills, comma separated
-"about": two plain sentences on who this person is professionally, in first person, no buzzwords
+"about": two plain sentences in first person saying what this person does and where, using only what the resume states. No feelings, preferences or goals ("I enjoy", "passionate about", "I love"), no buzzwords
 
 RESUME:
 \"\"\"
