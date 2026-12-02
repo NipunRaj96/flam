@@ -34,7 +34,7 @@ async def summarize_readme_with_groq(repo_name: str, readme_text: str, groq_api_
         "Write so a non-specialist can follow. No marketing words. Output only the sentences."
     )
     try:
-        return await llm.chat([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=150)
+        return await llm.chat([{"role": "user", "content": prompt}], task="public", temperature=0.2, max_tokens=150)
     except Exception as e:
         logger.warning("README summary failed for %s: %s", repo_name, e)
         return ""

@@ -214,6 +214,53 @@ def test_profile_shows_saved_content():
     assert "&lt;" in "\n".join(_profile_lines({"resume": "<b>x</b>"}))  # escaped for Telegram HTML
 
 
+def test_llm_router_failover():
+    from generator import llm
+    calls = []
+
+    def fake(name, plan):
+        async def call(model, messages, temperature, max_tokens, json_mode):
+            calls.append(name)
+            step = plan.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+        return call
+
+    async def go():
+        os.environ.update({"GROQ_API_KEY": "g", "GEMINI_API_KEY": "m", "GEMINI_MODELS": "gemini-x"})
+        llm._cooldown.clear()
+        # private work: Groq first; a long rate limit sends it to Gemini, and Groq cools down
+        llm._call_groq = fake("groq", [llm._CallError("limit", 600, "per day")])
+        llm._call_gemini = fake("gemini", ["from gemini"])
+        assert await llm.chat([{"role": "user", "content": "x"}]) == "from gemini"
+        assert calls == ["groq", "gemini"]
+        calls.clear()
+        llm._call_gemini = fake("gemini", ["again"])
+        assert await llm.chat([{"role": "user", "content": "x"}]) == "again" and calls == ["gemini"]  # Groq skipped
+        # public work: Gemini first; overloaded twice -> Groq
+        llm._cooldown.clear(); calls.clear()
+        llm._call_gemini = fake("gemini", [llm._CallError("overloaded", 0, "503")] * 2)
+        llm._call_groq = fake("groq", ["from groq"])
+        assert await llm.chat([{"role": "user", "content": "x"}], task="public") == "from groq"
+        assert calls == ["gemini", "gemini", "groq"]
+        # everything out of quota -> one clear error
+        llm._cooldown.clear(); calls.clear()
+        llm._call_groq = fake("groq", [llm._CallError("limit", 3600, "")])
+        llm._call_gemini = fake("gemini", [llm._CallError("limit", 7200, "")])
+        try:
+            await llm.chat([{"role": "user", "content": "x"}])
+            raise AssertionError("expected DailyLimitError")
+        except llm.DailyLimitError as e:
+            assert e.wait_seconds == 3600
+        llm._cooldown.clear()
+        for k in ("GROQ_API_KEY", "GEMINI_API_KEY", "GEMINI_MODELS"):
+            os.environ.pop(k, None)
+    import importlib
+    asyncio.run(go())
+    importlib.reload(llm)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

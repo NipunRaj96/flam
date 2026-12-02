@@ -19,7 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dotenv import dotenv_values  # noqa: E402
 import os  # noqa: E402
 
-os.environ.setdefault("GROQ_API_KEY", dotenv_values(Path(__file__).resolve().parent.parent / "secrets/.env").get("GROQ_API_KEY") or "")
+for _k, _v in dotenv_values(Path(__file__).resolve().parent.parent / "secrets/.env").items():
+    if _k in ("GROQ_API_KEY", "GEMINI_API_KEY") and _v:
+        os.environ.setdefault(_k, _v)
 
 from context.resume import extract_structured_profile_from_resume, extract_text_from_pdf  # noqa: E402
 from email_service.router import EmailApplicationService  # noqa: E402
