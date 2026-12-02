@@ -159,6 +159,8 @@ async def main():
 
     # /fact: multi-word keys, reserved keys, honest removal
     assert "notice_period" in text(await bot.say("/fact notice period 30 days"))
+    out = text(await bot.say("/fact notice period Immediate, expected_ctc 12-15 LPA, location Noida, India"))
+    assert "notice_period" in out and "expected_ctc" in out and "Noida, India" in out, out
     assert "come from your resume" in text(await bot.say("/fact skills Go"))
     assert "no fact called" in text(await bot.say("/fact nokey -"))
     assert "isn't a GitHub username" in text(await bot.say("/update_github bad_user!"))
