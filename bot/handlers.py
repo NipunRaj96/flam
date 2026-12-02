@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from html import escape, unescape
 from pathlib import Path
 from typing import Optional
@@ -281,6 +282,8 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 _KNOWN_FACTS = set(_FACT_HINT) | {"name", "email", "phone", "college", "degree", "graduation_year",
                                    "linkedin", "github", "portfolio", "gender_pronouns"}
+_LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} ")           # real log lines; traceback frames don't start with a date
+_PATH_RE = re.compile(r"(?:/[\w.@-]+)+/([\w.@-]+)")     # /app/temp/x.pdf -> x.pdf
 _LINKEDIN_RE = re.compile(r"linkedin\.com/in/[\w%-]+", re.IGNORECASE)
 _GITHUB_USER_RE = re.compile(r"github\.com/([A-Za-z0-9-]+)", re.IGNORECASE)
 
@@ -360,7 +363,9 @@ async def handle_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 @authorized
 async def handle_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     summary = get_telemetry_summary()
-    tail = "\n".join(get_recent_logs(lines=12))[-2500:]
+    lines = [ln for ln in get_recent_logs(lines=200) if _LOG_LINE.match(ln) and "httpx" not in ln]
+    lines = [_PATH_RE.sub(r"\1", ln.split(" | ", 1)[-1]) for ln in lines[-12:]]  # drop dates and folder paths
+    tail = "\n".join(lines)[-2500:] or "nothing logged yet"
     await _reply(update, (
         f"📋 <b>Telemetry</b>\nEvents: {summary['events_count']}\n"
         f"<code>{esc(summary['breakdown'])}</code>\n\n<pre>{esc(tail)}</pre>"
@@ -449,7 +454,10 @@ async def handle_linkedin(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _process_linkedin_text(update, chat_id, " ".join(context.args))
         return
     state.set_waiting(chat_id, "waiting_linkedin")
-    await _reply(update, "💼 Paste your LinkedIn About and experience text in your next message.")
+    await _reply(update, (
+        "💼 Send me your LinkedIn profile as a PDF: open your profile on LinkedIn (on a computer), "
+        "tap <b>Resources</b> or <b>More</b>, then <b>Save to PDF</b>, and send that file here.\n"
+        "Or paste your About and experience text in your next message."))
 
 
 async def _process_linkedin_text(update: Update, chat_id: int, text: str) -> None:
@@ -632,6 +640,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         text = ""
 
     caption = (msg.caption or "").lower()
+    if (state.get_waiting(chat_id) == "waiting_linkedin" or "linkedin" in caption) and len(text.strip()) >= 50:
+        tmp.unlink(missing_ok=True)
+        await _process_linkedin_text(update, chat_id, text)  # LinkedIn's "Save to PDF" of your profile
+        return
     ctx_now = await get_context(user.id)
     has_resume = TYPE_RESUME in ctx_now
     mine = [v.lower() for k, v in get_facts(ctx_now).items() if k in ("email", "name") and len(v) > 4]
@@ -650,7 +662,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             tmp.unlink(missing_ok=True)
             await _reply(update, "🤔 That PDF has very little text for a resume. Is it the right file?")
             return
-        tmp.replace(_resume_path(user.id))
+        shutil.move(str(tmp), str(_resume_path(user.id)))  # not rename: on the Space, /data is a different disk
         await _process_resume_text(update, chat_id, text, from_pdf=True)
     else:
         tmp.unlink(missing_ok=True)
