@@ -254,7 +254,8 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "<b>While applying</b>\n"
         "/edit &lt;n&gt; &lt;answer&gt; - change an answer in the preview\n"
         "/approve - submit · /cancel - discard\n"
-        "/jobs - work through the jobs career-ops found for you, one at a time\n\n"
+        "/jobs - work through the jobs career-ops found for you, one at a time\n"
+        "/stop - stop the queue; the job on screen goes back for later\n\n"
         "/profile - see your saved resume, GitHub and LinkedIn · /history - past applications"
     ))
 
@@ -1030,6 +1031,32 @@ async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 @authorized
+async def handle_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop working through the queue. Unlike /cancel, the job on screen is not skipped: its row
+    stays queued, so /jobs picks up from it. A job you sent yourself is left for /approve or /cancel."""
+    chat_id = _chat_id(update)
+    pending = state.get(chat_id)
+    left = len(job_queue.queued())
+    waiting = f" {left} job(s) waiting; send /jobs when you want them." if left else ""
+    if pending and not pending.queue_url:
+        await _reply(update, "The application on screen is one you sent me, not from the queue, so I left it. "
+                             "Use /approve or /cancel for it." + waiting)
+        return
+    if not pending:
+        await _reply(update, "The queue isn't running." + waiting)
+        return
+    state.remove(chat_id)
+    if pending.page:
+        try:
+            await pending.page.close()
+        except Exception:
+            pass
+    await mark_cancelled(pending.application_id)  # cancelled, not applied, so it can be opened again later
+    await _reply(update, "⏹ <b>Stopped.</b> The job on screen went back to the queue, so nothing was skipped."
+                 + (f" {left} job(s) waiting; send /jobs to pick up where you left off." if left else ""))
+
+
+@authorized
 async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cmd = (update.effective_message.text or "").split()[0]
     await _reply(update, f"I don't know <code>{esc(cmd[:40])}</code>. Send /help to see what I can do.")
@@ -1058,7 +1085,7 @@ async def _start_next(update: Update) -> None:
         if state.has_pending(chat_id):
             return
         head = " at ".join(x for x in (item["role"], item["company"]) if x) or item["url"]
-        await _reply(update, f"➡️ Next: <b>{esc(head)}</b> ({len(job_queue.queued())} left)")
+        await _reply(update, f"➡️ Next: <b>{esc(head)}</b> ({len(job_queue.queued())} left · /stop to stop)")
         if item["kind"] == "yc":
             await _start_yc(update, item)
             why = "started"
@@ -1122,5 +1149,5 @@ _COMMANDS.update({
     "github": handle_update_github, "linkedin": handle_linkedin, "template": handle_template,
     "fact": handle_fact, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
     "history": handle_history, "profile": handle_status, "help": handle_start, "logs": handle_logs, "approve": handle_approve,
-    "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs,
+    "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs, "stop": handle_stop,
 })
