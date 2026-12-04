@@ -57,6 +57,7 @@ _MENU = [
     ("template", "Set how your answers sound"),
     ("edit", "Change an answer in the preview"),
     ("jobs", "Work through the jobs career-ops found"),
+    ("stop", "Stop the queue (the rest stay queued)"),
     ("approve", "Submit the pending application"),
     ("cancel", "Discard the pending application"),
     ("profile", "See your saved resume, GitHub and LinkedIn"),
