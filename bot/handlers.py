@@ -39,6 +39,7 @@ from context.store import (
     TYPE_FACTS,
     TYPE_GITHUB,
     TYPE_LINKEDIN,
+    TYPE_ANSWERS,
     TYPE_RESUME,
     get_context,
     get_context_for_jd,
@@ -52,6 +53,7 @@ from custom_page.executor import CustomPageExecutor
 from email_service.router import EmailApplicationService
 from executor.form_executor import FormExecutor
 from generator import llm
+from generator.answer_bank import parse_bank, set_entry
 from generator.answer_generator import _FACT_HINT, AnswerGenerator
 from idempotency import (
     check_duplicate,
@@ -250,6 +252,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/update_github &lt;username&gt; - your projects\n"
         "/linkedin - paste your profile text\n"
         "/fact &lt;key&gt; &lt;value&gt; - things a resume doesn't say (notice period, expected CTC…)\n"
+        "/answers - your own answers to common questions\n"
         "/template - how your answers should sound\n\n"
         "<b>While applying</b>\n"
         "/edit &lt;n&gt; &lt;answer&gt; - change an answer in the preview\n"
@@ -491,6 +494,53 @@ async def handle_template(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     else:
         await _reply(update, "🎨 Using the default voice: plain, direct, specific.\nTo add your own notes: <code>/template edit …</code>")
 
+@authorized
+async def handle_answers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/answers -> your answer bank as a file; send it back edited to replace it.
+    /answers <key> <text> -> change one answer (or add a new kind of question)."""
+    chat_id = _chat_id(update)
+    user = await get_or_create_user(chat_id)
+    bank = (await get_context(user.id)).get(TYPE_ANSWERS, "")
+    raw = re.sub(r"^\s*[/\\]answers(@\w+)?\b", "", update.effective_message.text or "", flags=re.I).strip()
+    if raw:
+        key, _, text = raw.partition(" ")
+        if not text.strip():
+            await _reply(update, "Send the new answer after the key, e.g. <code>/answers why_leave I want more ownership…</code>")
+            return
+        await upsert_context(user.id, TYPE_ANSWERS, set_entry(bank, key, text))
+        await _reply(update, f"✅ Saved your answer for <code>{esc(key.lower())}</code>.")
+        return
+
+    state.set_waiting(chat_id, "waiting_answers")
+    if bank:
+        import io
+        keys = ", ".join(e.key for e in parse_bank(bank))
+        await update.effective_chat.send_document(
+            document=io.BytesIO(bank.encode("utf-8")), filename="answer_bank.md",
+            caption=f"📚 Your answer bank: {keys[:900]}")
+        await _reply(update, "Edit the file and send it back to replace it. "
+                             "To change one answer: <code>/answers why_leave …</code>")
+    else:
+        await _reply(update, (
+            "📚 <b>Answer bank</b>: your own answers to common questions (why leave, agentic work, "
+            "hardest problem…). I build form answers from them, in your words.\n\n"
+            "Send the .md file now. Each answer starts with <code>## key</code>, then a line "
+            "<code>ask: phrases, from, the question</code>, then your answer."))
+
+
+async def _save_answers(update: Update, chat_id: int, text: str) -> None:
+    entries = parse_bank(text)
+    if not entries:
+        await _reply(update, "🤔 I found no answers in that. Each one starts with a line like "
+                             "<code>## why_leave</code>, then <code>ask: …</code>, then the answer.")
+        return
+    user = await get_or_create_user(chat_id)
+    await upsert_context(user.id, TYPE_ANSWERS, text)
+    state.clear_waiting(chat_id)
+    todo = len(re.findall(r"(?m)^##\s", text)) - len(entries)
+    await _reply(update, f"✅ Saved {len(entries)} answers: {esc(', '.join(e.key for e in entries))}"
+                         + (f"\n{todo} still marked TODO or empty; I skip those." if todo > 0 else ""))
+
 
 @authorized
 async def handle_fact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -600,6 +650,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if waiting == "waiting_linkedin":
         await _process_linkedin_text(update, chat_id, text)
         return
+    if waiting == "waiting_answers":
+        await _save_answers(update, chat_id, text)
+        return
     if waiting == "waiting_template":
         user = await get_or_create_user(chat_id)
         await set_template(user.id, text)
@@ -652,6 +705,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if mime.startswith("image/"):
         await _handle_image(update, await doc.get_file(), mime, msg.caption or "")
+        return
+    if name.endswith((".md", ".txt")) or (state.get_waiting(chat_id) == "waiting_answers" and mime.startswith("text/")):
+        if (getattr(doc, "file_size", 0) or 0) > 200_000:
+            await _reply(update, "⚠️ That file is too big for an answer bank (200 KB max).")
+            return
+        text = bytes(await (await doc.get_file()).download_as_bytearray()).decode("utf-8", "replace")
+        await _save_answers(update, chat_id, text)
         return
     if not (name.endswith(".pdf") or mime == "application/pdf"):
         await _reply(update, "⚠️ I can read PDFs and images. Send a PDF resume, a job PDF, or a screenshot.")
@@ -1151,7 +1211,7 @@ async def _after_done(update: Update, pending: PendingApplication, outcome: str,
 _COMMANDS.update({
     "start": handle_start, "upload": handle_upload, "update_github": handle_update_github,
     "github": handle_update_github, "linkedin": handle_linkedin, "template": handle_template,
-    "fact": handle_fact, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
+    "fact": handle_fact, "answers": handle_answers, "add_mail_auth": handle_add_mail_auth, "status": handle_status,
     "history": handle_history, "profile": handle_status, "help": handle_start, "logs": handle_logs, "approve": handle_approve,
     "cancel": handle_cancel, "edit": handle_edit, "jobs": handle_jobs, "stop": handle_stop,
 })

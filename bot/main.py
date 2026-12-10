@@ -55,6 +55,7 @@ _MENU = [
     ("update_github", "Sync your GitHub projects"),
     ("linkedin", "Add LinkedIn text"),
     ("fact", "Set facts like notice period or CTC"),
+    ("answers", "Your own answers to common questions"),
     ("template", "Set how your answers sound"),
     ("edit", "Change an answer in the preview"),
     ("jobs", "Work through the jobs career-ops found"),
