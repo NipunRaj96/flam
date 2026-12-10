@@ -532,7 +532,7 @@ async def handle_fact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 def _fact_key(words: list[str]) -> tuple[str, int]:
     """Key at the start of a segment: a known multi-word key ("notice period") or the first word."""
-    low = [w.lower() for w in words]
+    low = [w.lower().rstrip(":=") for w in words]  # "notice_period:" is the key notice_period
     for n in (3, 2, 1):
         if len(low) >= n and "_".join(low[:n]).replace("-", "_") in _KNOWN_FACTS:
             return "_".join(low[:n]).replace("-", "_"), n
@@ -541,9 +541,10 @@ def _fact_key(words: list[str]) -> tuple[str, int]:
 
 def _parse_facts(text: str) -> list[tuple[str, str]]:
     """"notice_period 30 days, expected ctc 15 LPA, location Noida, India" -> three facts.
-    A comma starts a new fact only when a known key follows it, so "Noida, India" stays one value."""
+    A comma starts a new fact only when a known key follows it, so "Noida, India" stays one value.
+    "key - value", "key = value", "key: value" and a second "/fact" in the same message all work."""
     pairs: list[list[str]] = []
-    for seg in re.split(r"[,;\n]", text):
+    for seg in re.split(r"[,;\n]|\s/fact(?:@\w+)?\b", text, flags=re.I):
         words = seg.split()
         if not words:
             continue
@@ -552,7 +553,8 @@ def _parse_facts(text: str) -> list[tuple[str, str]]:
             pairs[-1][1] = f"{pairs[-1][1]}, {seg.strip()}" if pairs[-1][1] else seg.strip()
             continue
         pairs.append([key, " ".join(words[n:])])
-    return [(k, v.strip()) for k, v in pairs]
+    # "- 0" means 0; a lone "-" still means "remove"
+    return [(k, re.sub(r"^[-=:–—]+\s+(?=\S)", "", v.strip())) for k, v in pairs]
 
 
 @authorized
@@ -1099,6 +1101,8 @@ async def _start_next(update: Update) -> None:
             await _reply(update, "⏸ Queue paused. The rest stay queued; send /jobs when you're ready.")
             return
         job_queue.set_status(item["url"], "skipped" if why == "duplicate" else "failed")
+        if why != "duplicate":
+            await _reply(update, f"↪️ Taken off the queue. To apply by hand: {esc(item['url'])}")
     await _reply(update, "🎉 Queue is empty. Tonight's search will add more.")
 
 

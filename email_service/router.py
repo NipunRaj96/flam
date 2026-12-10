@@ -83,6 +83,32 @@ def _drop_unstated_details(body: str, facts: dict[str, str]) -> str:
     return body
 
 
+_COMMON = {"link", "links", "note", "what", "your", "with", "from", "about", "this", "that", "details",
+           "detail", "please", "share", "include", "url", "information", "info"}
+_PLACEHOLDER_RE = re.compile(r"\[[^\]\n]{2,80}\]|<[A-Za-z][^>\n]{1,80}>|\b(TBD|XXX)\b")
+
+
+def _drop_gaps(body: str, missing: list[str]) -> str:
+    """Remove lines with fill-in placeholders ("[Link to Loom video]") and "Label: ..." lines that
+    answer something the model itself listed as missing (it guesses those, e.g. "First build: ...")."""
+    words = {w for m in missing for w in re.findall(r"[a-z]{4,}", m.lower())} - _COMMON
+    out = []
+    for line in body.split("\n"):
+        label = line.split(":", 1)[0].lower() if ":" in line[:40] else ""
+        if _PLACEHOLDER_RE.search(line) or (label and words & set(re.findall(r"[a-z]{4,}", label))):
+            continue
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _fix_greeting(body: str, name: str) -> str:
+    """The post parser sometimes picks the candidate's own name as the person to greet."""
+    first = (name.split() or [""])[0]
+    if first:
+        body = re.sub(rf"^(Hi|Hello|Dear|Hey)\s+{re.escape(first)}\b[^,\n]*,", "Hello,", body, flags=re.I)
+    return body
+
+
 class EmailApplicationService:
     def __init__(self) -> None:
         self._oauth_tokens: dict[int, dict[str, Any]] = {}
@@ -124,6 +150,9 @@ class EmailApplicationService:
             for k, v in regex_facts(ctx.get("resume", "")).items():
                 facts.setdefault(k, v)
 
+        first = (facts.get("name", "").split() or [""])[0].lower()
+        if post and first and post.contact_name.lower().split()[:1] == [first]:
+            post.contact_name = ""  # the parser took the candidate's own name ("Hi Nipun")
         messages = [
             {"role": "system", "content": email_system(user_template)},
             {"role": "user", "content": build_email_prompt(jd_text, ctx, facts, post)},
@@ -145,13 +174,13 @@ class EmailApplicationService:
             f"Application for {role}, {name}" if role and name else "Job application"
         )
         body = clean_answer(str(data["body"]).replace("\\n", "\n"), "paragraph")
+        missing = [str(m).strip() for m in (data.get("missing_info") or []) if str(m).strip()]
         body = _drop_unstated_details(body, facts)
         jargon = find_jargon(body, jd_text)
         if jargon:
             body = clean_answer(await rewrite_plain(body, jargon), "paragraph")
+        body = _fix_greeting(_drop_gaps(body, missing), name)
         body = f"{body}\n\n{build_signature(facts)}"
-
-        missing = [str(m).strip() for m in (data.get("missing_info") or []) if str(m).strip()]
         mailto_url, gmail_url = build_links(to_email, subject, body)
 
         log_event("email_application_drafted", {"to_email": to_email, "subject": subject})

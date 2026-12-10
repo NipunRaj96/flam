@@ -101,6 +101,22 @@ def classify_url(url: str) -> Optional[str]:
     return None
 
 
+# Job-description pages whose form lives at a known sibling URL (checked against the live sites, Dec 2026).
+_FORM_PAGES = (
+    (re.compile(r"^(https://jobs\.ashbyhq\.com/[^/?#]+/[0-9a-f-]{36})/?(?:[?#].*)?$", re.I), r"\1/application"),
+    (re.compile(r"^(https://jobs\.(?:eu\.)?lever\.co/[^/?#]+/[0-9a-f-]{36})/?(?:[?#].*)?$", re.I), r"\1/apply"),
+    (re.compile(r"^(https://[a-z0-9-]+\.keka\.com/careers)/jobdetails/(\d+)\b.*$", re.I), r"\1/applyjob/\2"),
+)
+
+
+def form_page(url: str) -> str:
+    """The application form's URL for a job-description URL on Ashby, Lever or Keka; else the URL unchanged."""
+    for pat, repl in _FORM_PAGES:
+        if pat.match(url):
+            return pat.sub(repl, url)
+    return url
+
+
 def _skip_host(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return any(host == d or host.endswith("." + d) for d in _SKIP_DOMAINS)
@@ -127,7 +143,7 @@ def find_application_channel(text: str) -> tuple[Optional[str], Optional[str]]:
 
     for url in urls:
         if not _skip_host(url):
-            return "custom_career_page", url
+            return "custom_career_page", form_page(url)
 
     return None, None
 
