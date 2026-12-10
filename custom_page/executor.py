@@ -40,6 +40,18 @@ RECEIPTS_DIR.mkdir(exist_ok=True)
 _CONSENT_RE = re.compile(r"\b(agree|terms|privacy|consent|policy|acknowledge|gdpr|i have read)\b", re.IGNORECASE)
 _RESUME_RE = re.compile(r"\b(resume|cv|curriculum)\b", re.IGNORECASE)
 
+# The first same-site link whose text is about applying ("Apply", "Apply for this job"), or null.
+_APPLY_HREF_JS = r"""
+() => {
+  for (const a of document.querySelectorAll("a[href]")) {
+    const t = (a.innerText || "").trim();
+    if (t.length < 40 && /\bapply\b/i.test(t) && a.hostname === location.hostname && a.href !== location.href
+        && /^https?:$/.test(a.protocol)) return a.href;
+  }
+  return null;
+}
+"""
+
 _SCAN_JS = r"""
 () => {
   const CTRL = "input, textarea, select";
@@ -196,17 +208,24 @@ class CustomPageExecutor:
         await guard_page(page)
         try:
             logger.info("Navigating to career page: %s", page_url)
-            await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=8_000)
-            except Exception:
-                pass
-            try:  # some pages build the form with JS a few seconds after load
-                await page.wait_for_selector("input:not([type=hidden]), textarea, select", timeout=8_000)
-            except Exception:
-                pass
+            async def open_and_scan(url: str) -> dict[str, Any]:
+                await page.goto(url, wait_until="domcontentloaded", timeout=35_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                try:  # some pages build the form with JS a few seconds after load
+                    await page.wait_for_selector("input:not([type=hidden]), textarea, select", timeout=8_000)
+                except Exception:
+                    pass
+                return await page.evaluate(_SCAN_JS)
 
-            scan: dict[str, Any] = await page.evaluate(_SCAN_JS)
+            scan: dict[str, Any] = await open_and_scan(page_url)
+            if not scan["fields"]:  # a job description page: follow its own "Apply" link once (same site only)
+                apply_href = await page.evaluate(_APPLY_HREF_JS)
+                if apply_href:
+                    logger.info("No form; following the page's Apply link: %s", apply_href)
+                    scan = await open_and_scan(apply_href)
             fields: list[dict] = [f for f in scan["fields"] if f["field_type"] != "unsupported" or f["label"]]
             total = len(fields)
             fields = fields[:_MAX_FIELDS]

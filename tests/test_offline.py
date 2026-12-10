@@ -29,6 +29,18 @@ def test_classifier():
     assert find_application_channel("see https://www.linkedin.com/jobs/view/1")[0] is None   # login-walled
     assert find_application_channel("Join https://acme.com/careers/42")[0] == "custom_career_page"
     assert find_application_channel("nothing here")[0] is None
+    # job-description links go to the form page (Ashby, Lever, Keka); others are left alone
+    from classifier.link import form_page
+    u = "https://jobs.ashbyhq.com/outmarket/10a2487a-1594-4400-8404-9ad2e96eb253"
+    assert form_page(u) == u + "/application" and form_page(u + "/application") == u + "/application"
+    assert form_page(u + "?src=li") == u + "/application"
+    lv = "https://jobs.lever.co/onit/983d3c5d-55d7-4802-9865-80bf58c68bd4"
+    assert form_page(lv + "/") == lv + "/apply" and form_page(lv + "/apply") == lv + "/apply"
+    assert form_page("https://squadrun.keka.com/careers/jobdetails/33348") == \
+        "https://squadrun.keka.com/careers/applyjob/33348"
+    assert form_page("https://evil.example/jobs.ashbyhq.com/a/10a2487a-1594-4400-8404-9ad2e96eb253") == \
+        "https://evil.example/jobs.ashbyhq.com/a/10a2487a-1594-4400-8404-9ad2e96eb253"
+    assert find_application_channel(f"Apply: {lv}") == ("custom_career_page", lv + "/apply")
     e = ["noreply@a.com", "hello@a.com", "careers@a.com"]
     assert pick_apply_email("Questions: noreply@a.com hello@a.com. To apply write to careers@a.com", e) == "careers@a.com"
     assert extract_emails("a@b.com A@B.com") == ["a@b.com"]
@@ -267,6 +279,36 @@ def test_jargon_check():
     assert find_jargon("I built a scalable queue.", allowed="We need scalable systems") == []  # the post uses it
     assert find_jargon("I built a tool that cut setup time by 96%.") == []
     assert find_jargon("It loads dynamically.") == []  # "dynamically" is fine, "dynamic" the buzzword is not
+
+
+def test_fact_parsing():
+    from bot.handlers import _parse_facts
+    # what was actually sent: dashes, "=", colons, and a second /fact in one message
+    got = dict(_parse_facts("notice_period - 0 /fact current_ctc - 3lpa, expected ctc - 10lpa, "
+                            "years experience: = 1 year, location: Noida, India"))
+    assert got == {"notice_period": "0", "current_ctc": "3lpa", "expected_ctc": "10lpa",
+                   "years_experience": "1 year", "location": "Noida, India"}, got
+    assert _parse_facts("notice_period -") == [("notice_period", "-")]          # still means "remove"
+    assert dict(_parse_facts("portfolio https://nipun.framer.website/"))["portfolio"] == "https://nipun.framer.website/"
+
+
+def test_email_gaps_and_greeting():
+    from email_service.router import _drop_gaps, _fix_greeting
+    body = ("Hi Nipun,\n\nI'm Nipun, and I'd like to apply.\n\nLink to Nudge: https://github.com/x/nudge\n"
+            "Loom walkthrough: [Link to Loom video]\nFirst build: I would start with a dashboard.\n\n"
+            "The resume is attached.")
+    out = _fix_greeting(_drop_gaps(body, ["Loom video link", "Note on what to build first"]), "Nipun Kumar")
+    assert out.startswith("Hello,") and "Link to Nudge" in out, out
+    assert "[" not in out and "First build" not in out and "Loom" not in out, out
+    assert _fix_greeting("Hi Priya,\nx", "Nipun Kumar") == "Hi Priya,\nx"
+
+
+def test_nudge_uses_india_time():
+    import inspect
+    from bot import main
+    assert "Asia/Kolkata" in inspect.getsource(main._morning_nudge)
+    from zoneinfo import ZoneInfo
+    ZoneInfo("Asia/Kolkata")  # tzdata is installed
 
 
 if __name__ == "__main__":

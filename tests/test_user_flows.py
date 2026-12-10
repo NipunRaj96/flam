@@ -30,6 +30,8 @@ PAGES = {
         window.open('http://localhost:' + p + '/secret-popup');
         try { new WebSocket('ws://localhost:' + p + '/secret-ws'); } catch (e) {}</script>
         <form action="/done" method="post"><label>Full name <input name="name"></label><button>Submit</button></form>""",
+    "/jd": """<h1>AI Engineer</h1><p>About the role</p><a href="https://elsewhere.example/apply">Apply on LinkedIn</a>
+        <a href="/short">Apply for this job</a>""",
     "/loop": "<script>setTimeout(()=>{while(true){}},200)</script><p>loading</p>",
     "/late": """<div id=x></div><script>setTimeout(()=>{x.innerHTML='<form action="/done" method="post">'
         + '<label>Full name <input name=name></label><button>Submit</button></form>'},2500)</script>""",
@@ -197,6 +199,12 @@ async def main():
     # a form that appears a few seconds after load is found
     out = text(await bot.say(f"apply here {base}/late"))
     assert "Preview" in out, out
+    await bot.say("/cancel")
+
+    # a job description page: flam follows the site's own Apply link to the form
+    srv.gets.clear()
+    out = text(await bot.say(f"apply here {base}/jd"))
+    assert "Preview" in out and "/short" in srv.gets, out
     await bot.say("/cancel")
 
     # a page that freezes the browser gives up instead of hanging the bot

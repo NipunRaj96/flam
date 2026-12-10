@@ -18,6 +18,7 @@ import signal
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -77,11 +78,13 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _morning_nudge(bot) -> None:
-    """Once a day (NUDGE_HOUR, default 9, local time) say how many queued jobs are waiting."""
+    """Once a day (NUDGE_HOUR, default 9, in NUDGE_TZ, default India) say how many queued jobs are waiting.
+    The Space's clock is UTC, so the time zone is set here, not taken from the machine."""
     hour = int(os.getenv("NUDGE_HOUR", "9"))
+    tz = ZoneInfo(os.getenv("NUDGE_TZ", "Asia/Kolkata"))
     ids = [x.strip() for x in os.getenv("ALLOWED_TELEGRAM_IDS", "").split(",") if x.strip()]
     while True:
-        now = datetime.now()
+        now = datetime.now(tz)
         nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
         if nxt <= now:
             nxt += timedelta(days=1)
