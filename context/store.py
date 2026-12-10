@@ -17,7 +17,7 @@ from typing import Optional
 
 from sqlalchemy import func, select
 
-from db.models import ContextVersion, Template
+from db.models import Application, ApplicationAnswer, ContextVersion, Template
 from db.session import get_session
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,9 @@ TYPE_PORTFOLIO = "portfolio"
 TYPE_FACTS     = "structured_facts"   # auto-extracted from the resume (JSON)
 TYPE_USER_FACTS = "user_facts"        # set by the user with /fact; always wins (JSON)
 
-ALL_TYPES = (TYPE_RESUME, TYPE_GITHUB, TYPE_LINKEDIN, TYPE_PORTFOLIO, TYPE_FACTS, TYPE_USER_FACTS)
+TYPE_ANSWERS   = "answer_bank"        # the candidate's own answers, markdown (/answers)
+PAST_ANSWERS   = "past_answers"       # not stored: answers they edited and submitted, added for generation (JSON)
+ALL_TYPES = (TYPE_RESUME, TYPE_GITHUB, TYPE_LINKEDIN, TYPE_PORTFOLIO, TYPE_FACTS, TYPE_USER_FACTS, TYPE_ANSWERS)
 
 # How many GitHub repos to inject per JD (keeps context window tight)
 DEFAULT_TOP_N_REPOS = 3
@@ -148,7 +150,23 @@ async def get_context_for_jd(
         ctx[TYPE_GITHUB] = _filter_relevant_repos(
             ctx[TYPE_GITHUB], jd_text, top_n_repos
         )
+    past = await past_edited_answers(user_id)
+    if past:
+        ctx[PAST_ANSWERS] = json.dumps(past)
     return ctx
+
+
+async def past_edited_answers(user_id: int, limit: int = 100) -> list[tuple[str, str]]:
+    """(question, answer) pairs the user rewrote with /edit and then submitted, newest first."""
+    async with get_session() as session:
+        rows = await session.execute(
+            select(ApplicationAnswer.question_text, ApplicationAnswer.drafted_answer)
+            .join(Application, Application.id == ApplicationAnswer.application_id)
+            .where(Application.user_id == user_id, ApplicationAnswer.user_edited.is_(True),
+                   ApplicationAnswer.drafted_answer.is_not(None))
+            .order_by(ApplicationAnswer.id.desc()).limit(limit)
+        )
+        return [(q, a) for q, a in rows.all() if q and a and len(a) > 3]
 
 
 def _filter_relevant_repos(

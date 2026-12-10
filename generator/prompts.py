@@ -125,12 +125,13 @@ def build_user_prompt(
     if max_chars:
         limit += f"\nHard limit: at most {max_chars} characters including spaces."
 
+    own = own_answers_block(question, context)
     return f"""\
 THE ROLE
 {_role_block(post, jd_text, 1200)}
 
 CANDIDATE
-{_profile(context, facts or {}, resume_chars=3800, github_chars=1200, linkedin_chars=700)}
+{_profile(context, facts or {}, resume_chars=3800, github_chars=1200, linkedin_chars=700)}{own}
 
 QUESTION ON THE FORM
 {question}
@@ -140,6 +141,22 @@ THE FIELD
 
 Write the answer. Output only the answer text.
 """
+
+
+def own_answers_block(question: str, context: dict[str, str]) -> str:
+    """The candidate's own answers to questions like this one (answer bank + past edits), if any."""
+    import json
+    from generator.answer_bank import bank_block
+    try:
+        past = [tuple(p) for p in json.loads(context.get("past_answers") or "[]")]
+    except ValueError:
+        past = []
+    block = bank_block(question, context.get("answer_bank", ""), past)
+    if not block:
+        return ""
+    return ("\n\n--- THEIR OWN ANSWERS TO QUESTIONS LIKE THIS (their words and facts: build the answer from "
+            "these, fit it to this question, role and length; never carry over another company's name from an earlier answer) ---\n"
+            + block)
 
 
 def build_choice_prompt(
