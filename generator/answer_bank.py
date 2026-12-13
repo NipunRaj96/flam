@@ -106,8 +106,8 @@ def match_past(question: str, past: list[tuple[str, str]], min_overlap: float = 
 
 def bank_block(question: str, bank_md: str, past: list[tuple[str, str]]) -> str:
     """Text for the prompt's CANDIDATE section, or "" when nothing matches."""
-    parts = [f"[{e.key}]\n{e.text[:900]}" for e in match(question, parse_bank(bank_md))]
-    parts += [f'[earlier answer to "{q[:150]}"]\n{a[:900]}' for q, a in match_past(question, past)]
+    parts = [f"[{e.key}]\n{e.text[:1500]}" for e in match(question, parse_bank(bank_md))]
+    parts += [f'[earlier answer to "{q[:150]}"]\n{a[:1500]}' for q, a in match_past(question, past)]
     return "\n\n".join(parts)
 
 
