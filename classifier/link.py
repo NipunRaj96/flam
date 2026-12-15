@@ -117,6 +117,21 @@ def form_page(url: str) -> str:
     return url
 
 
+_JOB_PAGES = (
+    (re.compile(r"^(https://jobs\.ashbyhq\.com/[^/?#]+/[0-9a-f-]{36})/application/?(?:[?#].*)?$", re.I), r"\1"),
+    (re.compile(r"^(https://jobs\.(?:eu\.)?lever\.co/[^/?#]+/[0-9a-f-]{36})/apply/?(?:[?#].*)?$", re.I), r"\1"),
+    (re.compile(r"^(https://[a-z0-9-]+\.keka\.com/careers)/applyjob/(\d+)\b.*$", re.I), r"\1/jobdetails/\2"),
+)
+
+
+def job_page(url: str) -> str:
+    """The job description page behind an Ashby, Lever or Keka form URL (the reverse of form_page)."""
+    for pat, repl in _JOB_PAGES:
+        if pat.match(url):
+            return pat.sub(repl, url)
+    return url
+
+
 def _skip_host(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return any(host == d or host.endswith("." + d) for d in _SKIP_DOMAINS)

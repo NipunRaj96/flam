@@ -41,6 +41,9 @@ def test_classifier():
     assert form_page("https://evil.example/jobs.ashbyhq.com/a/10a2487a-1594-4400-8404-9ad2e96eb253") == \
         "https://evil.example/jobs.ashbyhq.com/a/10a2487a-1594-4400-8404-9ad2e96eb253"
     assert find_application_channel(f"Apply: {lv}") == ("custom_career_page", lv + "/apply")
+    from classifier.link import job_page   # and back, to read the job description first
+    assert job_page(lv + "/apply") == lv and job_page(u + "/application") == u and job_page(u) == u
+    assert job_page("https://squadrun.keka.com/careers/applyjob/33348") == "https://squadrun.keka.com/careers/jobdetails/33348"
     e = ["noreply@a.com", "hello@a.com", "careers@a.com"]
     assert pick_apply_email("Questions: noreply@a.com hello@a.com. To apply write to careers@a.com", e) == "careers@a.com"
     assert extract_emails("a@b.com A@B.com") == ["a@b.com"]

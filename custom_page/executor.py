@@ -27,6 +27,7 @@ from playwright.async_api import Browser, Page, Playwright, async_playwright
 from executor.confirm import phrases_on, wait_for_confirmation
 from telemetry.logger import log_event
 import egress_proxy
+from classifier.link import job_page
 from net_guard import _BROWSER_ARGS, _PAGE_OPTS, guard_page
 
 if TYPE_CHECKING:
@@ -40,6 +41,13 @@ RECEIPTS_DIR.mkdir(exist_ok=True)
 
 _CONSENT_RE = re.compile(r"\b(agree|terms|privacy|consent|policy|acknowledge|gdpr|i have read)\b", re.IGNORECASE)
 _RESUME_RE = re.compile(r"\b(resume|cv|curriculum)\b", re.IGNORECASE)
+
+async def _body_text(page: Page, limit: int = 4000) -> str:
+    try:
+        return (await page.evaluate("document.body ? document.body.innerText : ''"))[:limit]
+    except Exception:
+        return ""
+
 
 # The first same-site link whose text is about applying ("Apply", "Apply for this job"), or null.
 _APPLY_HREF_JS = r"""
@@ -223,8 +231,20 @@ class CustomPageExecutor:
                     pass
                 return await page.evaluate(_SCAN_JS)
 
+            # A queue row or a bare link carries no job text, and then "why us" answers get guessed.
+            # Read the job description page first when we know where it is.
+            if len(jd_text.strip()) < 400 and job_page(page_url) != page_url:
+                try:
+                    await page.goto(job_page(page_url), wait_until="domcontentloaded", timeout=25_000)
+                    await page.wait_for_timeout(1500)
+                    jd_text = f"{jd_text}\n\n{await _body_text(page)}".strip()
+                except Exception as exc:
+                    logger.info("Couldn't read the job description page: %s", exc)
+
             scan: dict[str, Any] = await open_and_scan(page_url)
             if not scan["fields"]:  # a job description page: follow its own "Apply" link once (same site only)
+                if len(jd_text.strip()) < 400:
+                    jd_text = f"{jd_text}\n\n{await _body_text(page)}".strip()
                 apply_href = await page.evaluate(_APPLY_HREF_JS)
                 if apply_href:
                     logger.info("No form; following the page's Apply link: %s", apply_href)
