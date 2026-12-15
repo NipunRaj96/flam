@@ -1079,7 +1079,8 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         if pending.platform == "custom_career_page":
-            receipt, confirmed = await (_custom_page_executor or CustomPageExecutor()).submit(pending.page, app_id)
+            receipt, confirmed = await (_custom_page_executor or CustomPageExecutor()).submit(
+                pending.page, app_id, pending.filled_fields)
         else:
             receipt, confirmed = await (_form_executor or FormExecutor()).submit(pending.page, pending.platform, app_id)
 
@@ -1131,6 +1132,36 @@ async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await mark_cancelled(pending.application_id)
     await _reply(update, "🚫 Discarded. Send the post again any time to retry.")
     await _after_done(update, pending, "skipped")
+
+
+_IDLE_MINUTES = int(os.getenv("FLAM_IDLE_MINUTES", "30"))
+
+
+async def close_idle_pages(bot, now=None) -> int:
+    """Close forms left open longer than FLAM_IDLE_MINUTES (default 30). An open page keeps running
+    a stranger's scripts; nothing of yours is in it before /approve, but there's no reason to keep it.
+    Queued jobs stay queued, like /stop. Returns how many were closed."""
+    from datetime import datetime, timedelta, timezone
+    now = now or datetime.now(timezone.utc)
+    closed = 0
+    for chat_id, pending in list(state._pending.items()):
+        if not pending.page or now - pending.shown_at < timedelta(minutes=_IDLE_MINUTES):
+            continue
+        state.remove(chat_id)
+        try:
+            await pending.page.close()
+        except Exception:
+            pass
+        await mark_cancelled(pending.application_id)
+        closed += 1
+        head = pending.post.headline() if pending.post else pending.form_url
+        try:
+            await bot.send_message(chat_id, f"⏱ Closed the form for {esc(head)} after {_IDLE_MINUTES} minutes "
+                                            "without /approve. Nothing was sent. Send /jobs or the link again to retry.",
+                                   parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            logger.warning("Idle-close notice failed: %s", exc)
+    return closed
 
 
 @authorized

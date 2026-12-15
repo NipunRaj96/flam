@@ -21,8 +21,20 @@ _PHRASES = (
 _URL_HINTS = ("formresponse", "thank", "confirm", "success", "submitted")
 
 
-async def wait_for_confirmation(page: Page, selector: Optional[str] = None, timeout_ms: int = 15_000) -> bool:
-    start_url = page.url.lower()
+async def phrases_on(page: Page) -> set[str]:
+    """Confirmation wording already on the page. Call it before clicking submit: a footer that
+    says "we'll be in touch" from the start proves nothing."""
+    try:
+        body = (await page.inner_text("body")).lower()
+    except Exception:
+        return set()
+    return {p for p in _PHRASES if p in body}
+
+
+async def wait_for_confirmation(page: Page, selector: Optional[str] = None, timeout_ms: int = 15_000,
+                                before: Optional[set[str]] = None, start_url: Optional[str] = None) -> bool:
+    before = before or set()
+    start_url = (start_url or page.url).lower()
     waited = 0
     while waited <= timeout_ms:
         if selector:
@@ -36,7 +48,7 @@ async def wait_for_confirmation(page: Page, selector: Optional[str] = None, time
             return True
         try:
             body = (await page.inner_text("body")).lower()
-            if any(p in body for p in _PHRASES):
+            if any(p in body for p in _PHRASES if p not in before):
                 return True
         except Exception:
             pass  # page is mid-navigation

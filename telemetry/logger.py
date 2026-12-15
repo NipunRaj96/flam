@@ -70,6 +70,8 @@ def log_event(event_type: str, data: Optional[dict[str, Any]] = None, level: str
 
     try:
         _LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        if _EVENT_LOG_FILE.exists() and _EVENT_LOG_FILE.stat().st_size > 5 * 1024 * 1024:
+            _EVENT_LOG_FILE.replace(_EVENT_LOG_FILE.with_suffix(".jsonl.1"))  # keep one old file, not forever
         with open(_EVENT_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
     except Exception as exc:

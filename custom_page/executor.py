@@ -24,8 +24,9 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from playwright.async_api import Browser, Page, Playwright, async_playwright
 
-from executor.confirm import wait_for_confirmation
+from executor.confirm import phrases_on, wait_for_confirmation
 from telemetry.logger import log_event
+import egress_proxy
 from net_guard import _BROWSER_ARGS, _PAGE_OPTS, guard_page
 
 if TYPE_CHECKING:
@@ -180,7 +181,8 @@ class CustomPageExecutor:
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True, args=_BROWSER_ARGS)
+        self._browser = await self._playwright.chromium.launch(
+            headless=True, args=_BROWSER_ARGS, **egress_proxy.launch_options(await egress_proxy.start()))
         logger.info("CustomPageExecutor started")
 
     async def stop(self) -> None:
@@ -287,12 +289,10 @@ class CustomPageExecutor:
             if result.value and f.get("maxlength") and len(result.value) > f["maxlength"]:
                 result.flagged = True
                 result.note = f"Too long for this field (max {f['maxlength']} characters). Shorten it with /edit."
-            if result.value:
-                try:
-                    await self._apply(page, f, result.value)
-                except Exception as exc:
-                    logger.warning("Could not fill %r: %s", f["label"], exc)
-                    result.flagged, result.note = True, "I couldn't put this in the form. Check it."
+            if result.value:  # checked now, typed into the page only on /approve (see submit)
+                problem = self._check(f, result.value)
+                if problem:
+                    result.flagged, result.note = True, problem
             entries[i] = _entry(f, result.value, result.source, result.flagged or f["confidence"] < 0.6,
                                 result.note or ("I wasn't sure what this field is." if f["confidence"] < 0.6 else ""),
                                 result.context_keys_used)
@@ -326,6 +326,16 @@ class CustomPageExecutor:
                 return i
         return None
 
+    def _check(self, f: dict, value: str) -> Optional[str]:
+        """Why this answer can't go into this field, or None. Runs without touching the page."""
+        if f["field_type"] in ("dropdown", "radio"):
+            if self._pick(f, value) is None:
+                return "None of the options match this answer. Pick one of them with /edit."
+        elif f["field_type"] == "checkbox":
+            if not any(self._pick(f, v) is not None for v in value.split("|") if v.strip()):
+                return "None of the options match this answer. Pick one of them with /edit."
+        return None
+
     async def _apply(self, page: Page, f: dict, value: str) -> None:
         def loc(i: int):
             return page.locator(f'[data-flam-id="{f["ids"][i]}"]')
@@ -340,6 +350,8 @@ class CustomPageExecutor:
             await loc(0).select_option(label=f["choices"][idx])
         elif ft in ("radio", "checkbox"):
             wanted = [v for v in value.split("|") if v.strip()] if ft == "checkbox" else [value]
+            if all(self._pick(f, w) is None for w in wanted):
+                raise RuntimeError(f"No option matches {value!r}")
             for w in wanted:
                 idx = self._pick(f, w)
                 if idx is None:
@@ -351,26 +363,47 @@ class CustomPageExecutor:
                     await target.evaluate("e => e.click()")  # styled inputs hidden behind a label
 
     async def refill(self, page: Page, field: dict, value: str) -> None:
+        """/edit: only checks the new answer. It reaches the page on /approve, like the others."""
         h = field.get("_handle")
         if not h:
             raise RuntimeError("That answer can't be changed in the live form.")
-        await self._apply(page, h, value)
+        problem = self._check(h, value)
+        if problem:
+            raise RuntimeError(problem)
 
     # -----------------------------------------------------------------------
     # submit & cancel
     # -----------------------------------------------------------------------
 
-    async def submit(self, page: Page, application_id: int) -> tuple[str, bool]:
+    async def submit(self, page: Page, application_id: int, fields: Optional[list[dict]] = None) -> tuple[str, bool]:
+        """Runs only after /approve. Your resume and answers go into the page here, not before,
+        so a page's scripts can't read them unless you approved this application."""
         btn = page.locator('[data-flam-submit="1"]').first
         if not await btn.count():
             btn = page.get_by_role("button", name=re.compile(r"^\s*(submit|send|apply)", re.IGNORECASE)).last
         if not await btn.count():
             raise RuntimeError("Could not find the submit button on the career page.")
 
-        for fid, path in self._uploads.pop(page, []):
-            await page.locator(f'[data-flam-id="{fid}"]').set_input_files(path)
+        uploads = self._uploads.pop(page, [])
         if self._uploads:  # forget pages that were cancelled or closed
             self._uploads = {p: v for p, v in self._uploads.items() if not p.is_closed()}
+        for fid, path in uploads:
+            await page.locator(f'[data-flam-id="{fid}"]').set_input_files(path)
+        if uploads:  # sites like Ashby fill fields from the resume; give them a moment, then ours go on top
+            await page.wait_for_timeout(1500)
+        failed = []
+        for f in fields or []:
+            h = f.get("_handle")
+            if h and f.get("value") is not None:
+                try:
+                    await self._apply(page, h, f["value"])
+                except Exception as exc:
+                    logger.warning("Could not fill %r: %s", f.get("question"), exc)
+                    failed.append(f.get("question") or "?")
+        if failed:
+            raise RuntimeError("I couldn't put these answers into the form, so nothing was sent: "
+                               + "; ".join(q[:60] for q in failed) + ". Apply on the site, or send the link again.")
+        before, start_url = await phrases_on(page), page.url
         await btn.scroll_into_view_if_needed()
         await btn.click()
         logger.info("Clicked submit for application %d", application_id)
@@ -388,7 +421,7 @@ class CustomPageExecutor:
                 f"The site didn't accept it: {invalid} required field(s) are still empty or invalid "
                 "(often a consent box I don't tick). Nothing was sent, so you can retry.")
 
-        confirmed = await wait_for_confirmation(page)
+        confirmed = await wait_for_confirmation(page, before=before, start_url=start_url)
         label = f"receipt_custom_{application_id}" if confirmed else f"unconfirmed_custom_{application_id}"
         receipt = await self._screenshot(page, label)
         await page.close()

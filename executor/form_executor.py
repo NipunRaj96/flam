@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from playwright.async_api import Browser, Locator, Page, Playwright, async_playwright
 
-from executor.confirm import wait_for_confirmation
+from executor.confirm import phrases_on, wait_for_confirmation
 from executor.knowledge_base import load_platform_config
+import egress_proxy
 from net_guard import _BROWSER_ARGS, _PAGE_OPTS, guard_page
 
 if TYPE_CHECKING:
@@ -70,7 +71,8 @@ class FormExecutor:
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True, args=_BROWSER_ARGS)
+        self._browser = await self._playwright.chromium.launch(
+            headless=True, args=_BROWSER_ARGS, **egress_proxy.launch_options(await egress_proxy.start()))
         logger.info("FormExecutor started (browser launched)")
 
     async def stop(self) -> None:
@@ -208,6 +210,8 @@ class FormExecutor:
                         await self._perform_fill_action(page, t["item"], t["field_type"], result.value, t["inputs"], selectors)
                     except Exception as exc:
                         logger.warning("Error filling %r (%s): %s", t["question"], t["field_type"], exc)
+                        result.flagged = True  # the preview must not show an answer the form doesn't have
+                        result.note = "I couldn't put this answer in the form. Fix it with /edit or on the site."
                 filled_fields.append(_entry(t["question"], t["field_type"], result,
                                             handle={"item": t["item"], "inputs": t["inputs"], "selectors": selectors}))
 
@@ -442,8 +446,8 @@ class FormExecutor:
                 if val == target_lower or target_lower in val:
                     await r.click()
                     return
-            if radios:
-                await radios[0].click()
+            # never guess: clicking the first option would send an answer the preview didn't show
+            raise RuntimeError(f"No option matches {value!r}")
         elif field_type == "checkbox":
             targets = [v.strip().lower() for v in value.split("|") if v.strip()]
             checkboxes = target_inputs or await item.locator(selectors["checkbox_selector"]).all()
@@ -503,10 +507,12 @@ class FormExecutor:
 
         submit_btn = page.locator(submit_sel).first
         await submit_btn.scroll_into_view_if_needed()
+        before, start_url = await phrases_on(page), page.url
         await submit_btn.click()
         logger.info("Submit clicked for application %d on %s", application_id, platform_id)
 
-        confirmed = await wait_for_confirmation(page, None if already_visible else conf_sel)
+        confirmed = await wait_for_confirmation(page, None if already_visible else conf_sel,
+                                                before=before, start_url=start_url)
         label = f"receipt_{application_id}" if confirmed else f"unconfirmed_{application_id}"
         receipt_path = await self._screenshot(page, label)
         await page.close()

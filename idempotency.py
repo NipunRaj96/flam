@@ -67,7 +67,9 @@ def _strip_url(url: str) -> str:
 async def resolve_canonical_url(url: str) -> str:
     """Follow redirects (forms.gle -> docs.google.com) and drop tracking params."""
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10,
+        import egress_proxy  # same pinned proxy as the browser, so DNS rebinding can't redirect this fetch
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10, trust_env=False,
+                                     proxy=await egress_proxy.start(),
                                      event_hooks={"request": [check_redirect]}) as client:
             resp = await client.head(url)
             if resp.status_code in (403, 405, 501):

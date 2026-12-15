@@ -99,6 +99,15 @@ async def _morning_nudge(bot) -> None:
                 logger.warning("Morning nudge failed: %s", exc)
 
 
+async def _close_idle_forms(bot) -> None:
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await handlers.close_idle_pages(bot)
+        except Exception as exc:
+            logger.warning("Idle form sweep failed: %s", exc)
+
+
 async def main() -> None:
     load_dotenv(dotenv_path=_ENV_PATH)
     setup_telemetry()
@@ -156,8 +165,10 @@ async def main() -> None:
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
         nudge = asyncio.create_task(_morning_nudge(app.bot))
+        sweeper = asyncio.create_task(_close_idle_forms(app.bot))
         await stop_event.wait()
         nudge.cancel()
+        sweeper.cancel()
     finally:
         logger.info("Shutting down")
         await app.updater.stop()

@@ -14,6 +14,10 @@ from tests.harness import Flam  # noqa: E402
 from tests.test_user_flows import RESUME_TEXT, _server, _tiny_pdf, text  # noqa: E402
 
 
+async def _true():
+    return True
+
+
 async def main():
     import net_guard
     from bot import state
@@ -78,6 +82,67 @@ async def main():
     _tiny_pdf(big, ["word"] * 60)
     big.write_bytes(big.read_bytes().replace(b"[0 0 595 842]", b"[0 0 999999999 842]"))
     assert "word" in await asyncio.wait_for(asyncio.to_thread(extract_text_from_pdf, str(big)), 20)
+
+    # DNS rebinding: the Python check was fooled (says "public"), but the proxy re-resolves and refuses
+    net_guard.is_public_host = lambda host: _true()
+    net_guard._cache.clear()
+    srv.gets.clear()
+    out = text(await bot.say(f"apply here http://localhost:{srv.server_port}/short"))
+    assert "Preview" not in out and "/short" not in srv.gets, (out, srv.gets)
+    net_guard.is_public_host = only_127
+
+    # nothing of yours reaches the page before /approve: not the resume, not the answers
+    srv.posts.clear(); srv.bodies.clear()
+    await bot.say(f"apply here {base}/upload2")
+    page = state.get(601).page
+    await bot.say("/edit 1 Jane Q Doe")
+    assert await page.evaluate("document.querySelector('[name=name]').value") == ""
+    assert await page.evaluate("document.getElementById('cv').files.length") == 0
+    out = text(await bot.say("/approve"))
+    assert "Submitted" in out, out
+    body = srv.bodies[-1]
+    assert b"Jane Q Doe" in body and b"resume" in body.lower(), body[:300]   # typed and attached on /approve
+
+    # an /edit to an option that doesn't exist is refused before anything is sent
+    await bot.say(f"apply here {base}/radio")
+    out = text(await bot.say("/edit 2 Maybe"))
+    assert "None of the options match" in out, out
+    assert "updated" in text(await bot.say("/edit 2 Yes")).lower()
+    await bot.say("/edit 1 Jane Doe")
+    srv.bodies.clear()
+    assert "Submitted" in text(await bot.say("/approve"))
+    assert b"rel=yes" in srv.bodies[-1], srv.bodies
+
+    # a form left open is closed after the idle limit; a queued job would stay queued
+    from bot import handlers
+    sent = []
+
+    class _Bot:
+        async def send_message(self, chat_id, text, **_):
+            sent.append(text)
+    await bot.say(f"apply here {base}/short")
+    page = state.get(601).page
+    assert await handlers.close_idle_pages(_Bot()) == 0                     # not idle yet
+    later = datetime.now(timezone.utc) + timedelta(minutes=handlers._IDLE_MINUTES + 1)
+    assert await handlers.close_idle_pages(_Bot(), now=later) == 1
+    assert state.get(601) is None and page.is_closed() and "Nothing was sent" in sent[-1]
+    assert "Already applied" not in text(await bot.say(f"apply here {base}/short"))   # can retry
+    await bot.say("/cancel")
+
+    # "we'll be in touch" already on the page before the click is not a confirmation
+    from executor.confirm import phrases_on, wait_for_confirmation
+    ex = handlers._custom_page_executor
+    pg = await ex._browser.new_page()
+    await pg.set_content("<form><button type=button>Submit</button></form><footer>We'll be in touch soon</footer>")
+    before = await phrases_on(pg)
+    assert not await wait_for_confirmation(pg, timeout_ms=1000, before=before)
+    await pg.evaluate("document.body.insertAdjacentHTML('beforeend', '<p>Application submitted</p>')")
+    assert await wait_for_confirmation(pg, timeout_ms=1000, before=before)
+    await pg.close()
+
+    # the proxy blocks a private host even with no browser route at all
+    import egress_proxy
+    assert await egress_proxy.pin("localhost") is None and await egress_proxy.pin("127.0.0.1") == "127.0.0.1"
 
     srv.shutdown()
     print("ALL SECURITY TESTS PASSED")

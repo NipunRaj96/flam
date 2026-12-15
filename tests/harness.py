@@ -125,7 +125,10 @@ class Flam:
             key = dotenv_values(_ROOT / "secrets" / ".env").get("GROQ_API_KEY")
             if key:
                 os.environ["GROQ_API_KEY"] = key
+        import egress_proxy
+        egress_proxy._test_allow.add("127.0.0.1")  # tests serve their pages from here
         if local_pages:
+            egress_proxy._test_allow.add("localhost")
             import net_guard
             real = net_guard.is_public_host
 

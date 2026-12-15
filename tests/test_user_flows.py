@@ -36,10 +36,16 @@ PAGES = {
         <button>Submit</button></form>""",
     "/upload": """<form action="/done" method="post" enctype="multipart/form-data"><label>Full name <input name="name"></label>
         <label>Resume <input type="file" name="cv" id="cv"></label><button>Submit</button></form>""",
+    "/upload2": None,  # same form as /upload, at a new address (set below)
+    "/radio": """<form action="/done" method="post"><label>Full name <input name="name"></label>
+        <fieldset><legend>Willing to relocate?</legend><label><input type="radio" name="rel" value="yes"> Yes</label>
+        <label><input type="radio" name="rel" value="no"> No</label></fieldset><button>Submit</button></form>""",
     "/loop": "<script>setTimeout(()=>{while(true){}},200)</script><p>loading</p>",
     "/late": """<div id=x></div><script>setTimeout(()=>{x.innerHTML='<form action="/done" method="post">'
         + '<label>Full name <input name=name></label><button>Submit</button></form>'},2500)</script>""",
 }
+
+PAGES["/upload2"] = PAGES["/upload"]
 
 
 class _H(http.server.BaseHTTPRequestHandler):
@@ -66,6 +72,8 @@ class _H(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.posts.append(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        self.server.bodies.append(self.rfile.read(n) if n else b"")
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -74,7 +82,7 @@ class _H(http.server.BaseHTTPRequestHandler):
 
 def _server():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    srv.posts, srv.gets = [], []
+    srv.posts, srv.gets, srv.bodies = [], [], []
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
