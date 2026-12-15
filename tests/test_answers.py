@@ -47,7 +47,10 @@ async def main():
     # a file with no sections is refused and nothing changes
     bad = md.with_name("bad.txt")
     bad.write_text("just some notes", encoding="utf-8")
+    assert "send /answers first" in text(await bot.send_pdf(bad, mime="text/plain"))   # not waiting: ignored
+    await bot.say("/answers")
     assert "found no answers" in text(await bot.send_pdf(bad, mime="text/plain"))
+    await bot.say("/cancel")
     assert "why_leave" in (await get_context(uid))["answer_bank"]
 
     # change one answer from the phone, keeping its ask line; add a new kind of question

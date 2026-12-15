@@ -50,7 +50,7 @@ def build_links(to_email: str, subject: str, body: str) -> tuple[str, str]:
     def make(with_body: bool) -> tuple[str, str]:
         tail = f"&body={q(body)}" if with_body else ""
         return (
-            f"mailto:{to_email}?subject={q(subject)}{tail}",
+            f"mailto:{q(to_email, safe='@')}?subject={q(subject)}{tail}",
             f"https://mail.google.com/mail/?view=cm&fs=1&to={q(to_email)}&su={q(subject)}{tail}",
         )
 

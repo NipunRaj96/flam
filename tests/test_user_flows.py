@@ -32,6 +32,10 @@ PAGES = {
         <form action="/done" method="post"><label>Full name <input name="name"></label><button>Submit</button></form>""",
     "/jd": """<h1>AI Engineer</h1><p>About the role</p><a href="https://elsewhere.example/apply">Apply on LinkedIn</a>
         <a href="/short">Apply for this job</a>""",
+    "/imgredir": """<img src="/r2"><form action="/done" method="post"><label>Full name <input name="name"></label>
+        <button>Submit</button></form>""",
+    "/upload": """<form action="/done" method="post" enctype="multipart/form-data"><label>Full name <input name="name"></label>
+        <label>Resume <input type="file" name="cv" id="cv"></label><button>Submit</button></form>""",
     "/loop": "<script>setTimeout(()=>{while(true){}},200)</script><p>loading</p>",
     "/late": """<div id=x></div><script>setTimeout(()=>{x.innerHTML='<form action="/done" method="post">'
         + '<label>Full name <input name=name></label><button>Submit</button></form>'},2500)</script>""",
@@ -44,6 +48,11 @@ class _H(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.gets.append(self.path)
+        if self.path == "/r2":  # an image that redirects to an internal host
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/secret-img")
+            self.end_headers()
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/consent")

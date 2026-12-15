@@ -20,7 +20,7 @@ from playwright.async_api import Browser, Locator, Page, Playwright, async_playw
 
 from executor.confirm import wait_for_confirmation
 from executor.knowledge_base import load_platform_config
-from net_guard import guard_page
+from net_guard import _BROWSER_ARGS, _PAGE_OPTS, guard_page
 
 if TYPE_CHECKING:
     from generator.answer_generator import AnswerGenerator
@@ -70,7 +70,7 @@ class FormExecutor:
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True)
+        self._browser = await self._playwright.chromium.launch(headless=True, args=_BROWSER_ARGS)
         logger.info("FormExecutor started (browser launched)")
 
     async def stop(self) -> None:
@@ -102,7 +102,7 @@ class FormExecutor:
         config = load_platform_config(platform_id)
         nav_type = config.get("navigation", {}).get("type", "standard")
 
-        page = await self._browser.new_page()
+        page = await self._browser.new_page(**_PAGE_OPTS)
         await guard_page(page)
         try:
             logger.info("Navigating to %s (%s)", form_url, platform_id)

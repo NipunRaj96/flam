@@ -5,7 +5,9 @@ task.md
 
 # ── Secrets & Credentials ──────────────────────────────────────────────────
 # Keep .env.example tracked, ignore real credentials
-secrets/.env
+secrets/*
+!secrets/.env.example
+!secrets/README.md
 .env
 .env.*
 !.env.example

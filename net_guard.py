@@ -15,6 +15,11 @@ from urllib.parse import urljoin, urlparse
 
 _cache: dict[str, bool] = {}
 
+# Chromium settings that close side doors the request router can't see.
+_BROWSER_ARGS = ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",  # no STUN/UDP probes
+                 "--disable-features=NetworkPrediction", "--dns-prefetch-disable"]
+_PAGE_OPTS = {"service_workers": "block", "accept_downloads": False}  # workers' fetches could skip the router
+
 
 async def is_public_host(host: str) -> bool:
     """True only if every address the host resolves to is a public one."""
@@ -34,6 +39,8 @@ def _public_ip(raw: str) -> bool:
     if ip.version == 6:
         if ip.ipv4_mapped:
             ip = ip.ipv4_mapped
+        elif int(ip) < 2 ** 32:  # IPv4-compatible (::a9fe:a9fe is 169.254.169.254)
+            ip = ipaddress.ip_address(int(ip))
         elif ip in ipaddress.ip_network("64:ff9b::/96"):  # NAT64 wraps an IPv4 address
             ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
     return ip.is_global
@@ -55,9 +62,8 @@ async def guard_page(page) -> None:
             return await route.continue_()
         if not await is_public_url(url):
             return await route.abort("blockedbyclient")
-        if not req.is_navigation_request():
-            return await route.continue_()
-        # Page loads: fetch without following redirects, so each hop comes back through here.
+        # Fetch without following redirects, so every hop (page loads, images, scripts, fetch())
+        # comes back through here. Playwright's continue_() would follow redirects unchecked.
         try:
             resp = await route.fetch(max_redirects=0)
         except Exception:

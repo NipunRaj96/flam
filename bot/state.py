@@ -10,6 +10,7 @@ main.py cancels any leftover DB drafts at startup.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -30,6 +31,8 @@ class PendingApplication:
     notes: list[str] = field(default_factory=list)
     warned: bool = False                 # user has seen the 'some answers are empty' warning
     queue_url: str = ""                  # set when this came from the career-ops queue (/jobs)
+    # when this preview was made: /approve, /edit and /cancel sent before it are for the previous job
+    shown_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 _pending: dict[int, PendingApplication] = {}

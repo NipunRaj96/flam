@@ -127,13 +127,27 @@ def authorized(fn):
     @functools.wraps(fn)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
-        if getattr(update.effective_chat, "type", "private") != "private":
+        if getattr(update, "edited_message", None) is not None:
+            return  # editing an old "/approve" or link must not run it again
+        chat = update.effective_chat
+        if chat is None or chat.type != "private":
             return  # flam keeps your profile per private chat; groups would get a second, empty one
         if user is None or not _allowed(user.id):
-            log_event("unauthorized_access", {"user_id": getattr(user, "id", None)})
+            logger.info("Ignored a message from a user who isn't allowed")  # not to events.jsonl: strangers could grow it
             return
         await fn(update, context)
     return wrapper
+
+
+def _stale(update: Update, pending) -> bool:
+    """True for a command sent before this preview existed: a double-tapped /approve, or one typed
+    while the next queued job was being filled. It was meant for the previous job."""
+    sent = getattr(update.effective_message, "date", None)
+    return sent is not None and sent < pending.shown_at.replace(microsecond=0)
+
+
+_STALE_MSG = ("⚠️ You sent that before this preview appeared, so it was meant for the previous job. "
+              "I ignored it. Check the preview above, then send it again.")
 
 
 def _plain(html_text: str) -> str:
@@ -706,12 +720,19 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if mime.startswith("image/"):
         await _handle_image(update, await doc.get_file(), mime, msg.caption or "")
         return
-    if name.endswith((".md", ".txt")) or (state.get_waiting(chat_id) == "waiting_answers" and mime.startswith("text/")):
+    is_text = name.endswith((".md", ".txt")) or mime.startswith("text/")
+    if is_text and (state.get_waiting(chat_id) == "waiting_answers" or "answers" in (msg.caption or "").lower()):
         if (getattr(doc, "file_size", 0) or 0) > 200_000:
             await _reply(update, "⚠️ That file is too big for an answer bank (200 KB max).")
             return
         text = bytes(await (await doc.get_file()).download_as_bytearray()).decode("utf-8", "replace")
         await _save_answers(update, chat_id, text)
+        return
+    if is_text:
+        await _reply(update, "📚 To replace your answer bank, send /answers first, then the file.")
+        return
+    if (getattr(doc, "file_size", 0) or 0) > 10_000_000:
+        await _reply(update, "⚠️ That PDF is over 10 MB. Send a smaller file, or paste the text.")
         return
     if not (name.endswith(".pdf") or mime == "application/pdf"):
         await _reply(update, "⚠️ I can read PDFs and images. Send a PDF resume, a job PDF, or a screenshot.")
@@ -723,7 +744,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     tmp = TMP_DIR / f"incoming_{chat_id}.pdf"
     await (await doc.get_file()).download_to_drive(str(tmp))
     try:
-        text = extract_text_from_pdf(str(tmp))
+        text = await asyncio.to_thread(extract_text_from_pdf, str(tmp))  # big PDFs would freeze the bot
     except Exception as exc:
         logger.warning("PDF read failed: %s", exc)
         text = ""
@@ -737,8 +758,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     has_resume = TYPE_RESUME in ctx_now
     mine = [v.lower() for k, v in get_facts(ctx_now).items() if k in ("email", "name") and len(v) > 4]
     looks_like_mine = not caption and any(v in text.lower() for v in mine)  # a new version of your own resume
-    is_resume = (state.get_waiting(chat_id) == "waiting_resume" or "resume" in caption
-                 or re.search(r"\bcv\b", caption) or not has_resume or looks_like_mine)
+    # a short caption like "my resume" means yours; a forwarded job PDF captioned "send your resume to hr@…" doesn't
+    short_resume_caption = len(caption.split()) <= 3 and re.search(r"\b(resume|cv)\b", caption)
+    is_resume = (state.get_waiting(chat_id) == "waiting_resume" or short_resume_caption or not has_resume)
+    if looks_like_mine and not is_resume:  # your name or email is in it, but it may be a stranger's file
+        tmp.unlink(missing_ok=True)
+        await _reply(update, "📄 This PDF mentions you. If it's a new version of your resume, send /upload, "
+                             "then the file again. If it's a job post, paste the text instead.")
+        return
 
     if len(text.strip()) < 50:
         tmp.unlink(missing_ok=True)
@@ -909,6 +936,10 @@ async def _run_form(update, say, status, user_id, app_id, channel, form_id, text
         page=page, jd_hash=jd_hash, form_id=form_id, post=post, notes=notes,
     ))
     name = "Career page" if is_custom else channel.replace("_", " ").title()
+    from urllib.parse import urlparse
+    real = urlparse(page.url).hostname or ""
+    if real and real != (urlparse(form_id).hostname or ""):  # a redirect or the page's Apply link moved us
+        notes = [f"The form is on {real}, not the site in the link. /approve submits it there."] + list(notes)
     await _send_blocks(update, status, _preview_blocks(post, name, form_id, fields, notes))
 
 
@@ -950,6 +981,9 @@ async def handle_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     pending = state.get(chat_id)
     if not pending:
         await _reply(update, "Nothing to edit. Send me a post first.")
+        return
+    if _stale(update, pending):
+        await _reply(update, _STALE_MSG)
         return
 
     m = _EDIT_RE.match((update.effective_message.text or "").strip())
@@ -1002,6 +1036,9 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not pending:
         await _reply(update, "No pending application to approve. If I restarted since the preview, "
                              "send the post again.")
+        return
+    if _stale(update, pending):
+        await _reply(update, _STALE_MSG)
         return
     if pending.page and pending.page.is_closed():
         state.remove(chat_id)
@@ -1077,6 +1114,10 @@ async def handle_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 @authorized
 async def handle_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = _chat_id(update)
+    current = state.get(chat_id)
+    if current and _stale(update, current):
+        await _reply(update, _STALE_MSG)
+        return
     waiting = state.clear_waiting(chat_id)
     pending = state.remove(chat_id)
     if not pending:

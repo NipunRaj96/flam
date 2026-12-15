@@ -29,7 +29,7 @@ def _page_text(page) -> str:
     then the right one."""
     words = page.extract_words()
     width = int(page.width)
-    if len(words) < 40:
+    if len(words) < 40 or not 0 < width <= 5000:  # a forged MediaBox could make this loop huge
         return page.extract_text() or ""
     body = [w for w in words if w["top"] > page.height * 0.12]   # skip a full-width name/contact header
     cover = [0] * (width + 1)
@@ -61,7 +61,7 @@ def extract_text_from_pdf(pdf_bytes_or_path: bytes | str) -> str:
     src = io.BytesIO(pdf_bytes_or_path) if isinstance(pdf_bytes_or_path, bytes) else pdf_bytes_or_path
     parts, links = [], []
     with pdfplumber.open(src) as pdf:
-        for page in pdf.pages:
+        for page in pdf.pages[:20]:  # resumes and job posts are short; a 5,000-page PDF would stall the bot
             t = _page_text(page)
             if t:
                 parts.append(t.strip())

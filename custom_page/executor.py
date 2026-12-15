@@ -26,7 +26,7 @@ from playwright.async_api import Browser, Page, Playwright, async_playwright
 
 from executor.confirm import wait_for_confirmation
 from telemetry.logger import log_event
-from net_guard import guard_page
+from net_guard import _BROWSER_ARGS, _PAGE_OPTS, guard_page
 
 if TYPE_CHECKING:
     from generator.answer_generator import AnswerGenerator
@@ -176,10 +176,11 @@ class CustomPageExecutor:
     def __init__(self) -> None:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
+        self._uploads: dict[Page, list[tuple[str, str]]] = {}  # resume files to attach on /approve, not before
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=True)
+        self._browser = await self._playwright.chromium.launch(headless=True, args=_BROWSER_ARGS)
         logger.info("CustomPageExecutor started")
 
     async def stop(self) -> None:
@@ -204,7 +205,7 @@ class CustomPageExecutor:
         resume_path: Optional[str] = None,
     ) -> tuple[Page, list[dict], list[str]]:
         assert self._browser is not None, "Call start() first."
-        page = await self._browser.new_page()
+        page = await self._browser.new_page(**_PAGE_OPTS)
         await guard_page(page)
         try:
             logger.info("Navigating to career page: %s", page_url)
@@ -301,7 +302,8 @@ class CustomPageExecutor:
         label = f["label"] or "File upload"
         if _RESUME_RE.search(label) and resume_path and Path(resume_path).exists():
             try:
-                await page.locator(f'[data-flam-id="{f["ids"][0]}"]').set_input_files(resume_path)
+                # Attached only in submit(): until you /approve, the page's scripts never see your resume.
+                self._uploads.setdefault(page, []).append((f["ids"][0], resume_path))
                 return _entry(f, Path(resume_path).name, "profile", False, "", ["file:resume"])
             except Exception as exc:
                 logger.warning("Resume upload failed: %s", exc)
@@ -365,6 +367,10 @@ class CustomPageExecutor:
         if not await btn.count():
             raise RuntimeError("Could not find the submit button on the career page.")
 
+        for fid, path in self._uploads.pop(page, []):
+            await page.locator(f'[data-flam-id="{fid}"]').set_input_files(path)
+        if self._uploads:  # forget pages that were cancelled or closed
+            self._uploads = {p: v for p, v in self._uploads.items() if not p.is_closed()}
         await btn.scroll_into_view_if_needed()
         await btn.click()
         logger.info("Clicked submit for application %d", application_id)

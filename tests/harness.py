@@ -53,6 +53,7 @@ class Sent:
 class _Msg:
     def __init__(self, log: list[Sent], text: str = "", caption: str = "", photo=None, document=None):
         self._log, self.text, self.caption, self.photo, self.document = log, text, caption, photo, document
+        self.date = None  # like Telegram's send time; tests set it to simulate an old message
         self._sent: Optional[Sent] = None
 
     async def reply_text(self, text, parse_mode=None, **_):
@@ -154,7 +155,8 @@ class Flam:
         chat = _Chat(self.user_id, self.log)
         chat.type = "private"
         return SimpleNamespace(effective_message=msg, effective_chat=chat,
-                               effective_user=SimpleNamespace(id=uid))
+                               effective_user=SimpleNamespace(id=uid),
+                               edited_message=msg if getattr(msg, "edited", False) else None)
 
     async def _dispatch(self, msg: _Msg, from_user: Optional[int]) -> list[Sent]:
         from bot import handlers
@@ -177,9 +179,12 @@ class Flam:
             await handlers.handle_message(update, ctx)
         return self.log[start:]
 
-    async def say(self, text: str, from_user: Optional[int] = None) -> list[Sent]:
-        """Send a text message or /command. Returns everything flam sent in response."""
-        return await self._dispatch(_Msg(self.log, text=text), from_user)
+    async def say(self, text: str, from_user: Optional[int] = None, date=None, edited: bool = False) -> list[Sent]:
+        """Send a text message or /command. Returns everything flam sent in response.
+        date: when it was sent (default: now). edited: it arrives as an edit of an old message."""
+        msg = _Msg(self.log, text=text)
+        msg.date, msg.edited = date, edited
+        return await self._dispatch(msg, from_user)
 
     async def send_pdf(self, path: str | Path, caption: str = "", file_name: Optional[str] = None,
                        mime: str = "application/pdf", from_user: Optional[int] = None) -> list[Sent]:
